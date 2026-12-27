@@ -41,6 +41,16 @@ specific to this repository; `git diff 4995b85b3` shows it.
 - The game's process ends when it should, the game keeps its mouse, and DLSS Ray Reconstruction recovers when video memory is short.
 - Lights made with the Remix API are in captures, can be edited, and keep their flicker (`remixapi_LightInfoModulationEXT`).
 
+## Install
+
+You need S.T.A.L.K.E.R. Anomaly's DirectX 8 exe in its own folder, set up for RTX Remix.
+
+1. Install [Remix Plus v2.2.1](https://github.com/RemixPlus/remix-plus/releases/tag/remix-plus-2.2.1) for x64 games.
+2. Get `remix-plus-anomaly-r34d.zip` from the [releases](https://github.com/TheEffeminateKing/remix-plus-anomaly/releases). Copy
+   everything in it into the same folder and overwrite.
+3. Copy `rtx.conf` from the [RTX Remix Suite](https://github.com/TheEffeminateKing/anomaly-rtx-remix-suite/releases)
+   (`Anomaly-Remix-conf.zip`) into that folder. The game does not look right without it.
+
 ## Build
 
 As for Remix Plus, see [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md). Clone with `--recursive`.
