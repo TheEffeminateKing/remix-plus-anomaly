@@ -43,13 +43,12 @@ specific to this repository; `git diff 4995b85b3` shows it.
 
 ## Install
 
-You need S.T.A.L.K.E.R. Anomaly's DirectX 8 exe in its own folder, set up for RTX Remix.
+One zip has everything: Remix Plus v2.2.1, the changes for Anomaly and the `rtx.conf` for the game.
 
-1. Install [Remix Plus v2.2.1](https://github.com/RemixPlus/remix-plus/releases/tag/remix-plus-2.2.1) for x64 games.
-2. Get `remix-plus-anomaly-r34d.zip` from the [releases](https://github.com/TheEffeminateKing/remix-plus-anomaly/releases). Copy
-   everything in it into the same folder and overwrite.
-3. Copy `rtx.conf` from the [RTX Remix Suite](https://github.com/TheEffeminateKing/anomaly-rtx-remix-suite/releases)
-   (`Anomaly-Remix-conf.zip`) into that folder. The game does not look right without it.
+1. In Anomaly's folder, make a copy of the `bin` folder and name it `bin-remix`. This keeps your normal game as it is.
+2. Copy everything from `remix-plus-anomaly-r34d-full.zip` ([releases](https://github.com/TheEffeminateKing/remix-plus-anomaly/releases))
+   into `bin-remix` and overwrite.
+3. Start `AnomalyDX8.exe` or `AnomalyDX8AVX.exe` from `bin-remix`. In Mod Organizer 2, set "Start in" to that folder.
 
 ## Build
 
