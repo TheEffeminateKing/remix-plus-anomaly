@@ -121,6 +121,9 @@ namespace dxvk {
         // through: they can be gone.
         const void* pObjectAddress = nullptr;
         const void* pSlotAddress = nullptr;
+        // The scene handle of an unchanged object without a raster service or a decal rank, which the scene could keep
+        // on showing without a draw (D3D9FrontendApp::retain). 0 otherwise.
+        uint64_t retainable = 0;
       };
 
       class D3D9FrontendApp;
@@ -201,6 +204,12 @@ namespace dxvk {
         // Counts a scene-owned object as drawn this frame although the game drew it in another pass only, such as its
         // sun shadow pass, so it does not age out. An unknown or released handle is ignored.
         void keepAlive(uint64_t handle);
+
+        // Counts a scene-owned object as drawn in every frame, or no longer. token: reported by takeLostTokens when the
+        // scene gives the object back or its description goes out of date, so that the game draws it again.
+        void retain(uint64_t handle, uint32_t token, bool on);
+        // all: every retained object has to be drawn again.
+        std::vector<uint32_t> takeLostTokens(bool& all);
 
         // The frame's commands for the CS thread: the first call in a D3D9 frame returns them, later calls null.
         std::shared_ptr<translator::FrameBatch> takeFrameBatch();

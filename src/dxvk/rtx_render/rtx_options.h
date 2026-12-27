@@ -1727,6 +1727,11 @@ namespace dxvk {
                "without refit support. They take longer to build, but are built once, and trace faster. If the geometry "
                "later starts changing, its BLAS is rebuilt with refit support.");
 
+    RTX_OPTION("rtx", bool, preferFastTraceForDeformingBlas, false,
+               "Builds the per-geometry BLASes of geometry that is refit but has no bones, such as trees swaying in the "
+               "wind, with the fast-trace build flag. They trace faster, and take longer to build when they appear and "
+               "at every rebuild (rtx.maxBlasRefitsBeforeRebuild). Refitting them costs the same.");
+
     RTX_OPTION("rtx", bool, preferFastTraceForStaticMergedBlas, false,
                "Builds merged BLAS buckets that hold only static geometry with the fast-trace build flag. Needs "
                "rtx.splitBlasBucketsByVolatility. These buckets hold most of the world and are traced by every ray, so "

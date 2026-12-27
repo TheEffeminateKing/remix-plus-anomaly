@@ -477,6 +477,7 @@ namespace dxvk {
           bool hiddenUnseen = false;    // hidden in the frames it is not drawn, until the app thread's destroy arrives
         };
         std::unordered_map<uint64_t, Object> objects;
+        std::unordered_set<uint64_t> retained;   // shown without a draw (FrameBatch::Retain)
         // The objects the scene accepted this frame, for the pairing with the objects that went stale (endFrame).
         std::vector<uint64_t> createdThisFrame;
         // Objects whose scene entry has a merged pass (SceneInterface::setMergedPass).
@@ -1515,10 +1516,17 @@ namespace dxvk {
               sceneInterface.setSortOrder(order.handle, order.order);
             }
           }
-          for (const uint64_t handle : batch.seen) {
+          for (const translator::FrameBatch::Retain& item : batch.retains) {
+            if (item.on) {
+              retained.insert(item.handle);
+            } else {
+              retained.erase(item.handle);
+            }
+          }
+          const auto noteSeen = [&](const uint64_t handle) {
             const auto found = objects.find(handle);
             if (found == objects.end()) {
-              continue;
+              return;
             }
             Object& object = found->second;
             object.frameLastSeen = frame;
@@ -1534,6 +1542,12 @@ namespace dxvk {
             if (object.replaced) {
               sceneInterface.markDrawn(handle);
             }
+          };
+          for (const uint64_t handle : batch.seen) {
+            noteSeen(handle);
+          }
+          for (const uint64_t handle : retained) {
+            noteSeen(handle);
           }
           // An object drawn this frame without its merged pass is the first draw's alone again, as on the per-draw path.
           for (auto it = mergedPasses.begin(); it != mergedPasses.end();) {
@@ -2008,6 +2022,7 @@ namespace dxvk {
           translator::MaterialIdentityParts skinMaterialParts;
           XXH64_hash_t skinObjectKey = 0;
           translator::PlaceHistory places;  // the world places its last draw read from its constants
+          uint32_t keepToken = 0;           // set while the scene shows the object without a draw (retain)
           XXH64_hash_t resetSignature = 0;  // translator::DrawInputs::resetSignature of the last draw (0 = coarse-keyed)
           // The last full preparation's record and derived state.
           translator::DrawInputs last;
@@ -2171,8 +2186,17 @@ namespace dxvk {
           frames = 0;
         }
 
+        // retain: the tokens whose objects have to be drawn again.
+        std::vector<uint32_t> lostTokens;
+        bool lostAll = false;
+
         void dropHandle(Object& object) {
           byHandle.erase(object.handle);
+          if (object.keepToken != 0) {
+            batch->retains.push_back({ object.handle, false });
+            lostTokens.push_back(object.keepToken);
+            object.keepToken = 0;
+          }
           object.handle = 0;
           object.state = State::Legacy;
           object.sortOrder = -1;
@@ -3026,6 +3050,9 @@ namespace dxvk {
               }
               batch->seen.push_back(object.handle);
               noteSortOrder(object, categories, false);
+              if (repeat && !object.rasterService && object.sortOrder < 0) {
+                decision.retainable = object.handle;
+              }
               if (object.rasterService) {
                 // The scene owns the object, and its draw still feeds the raster services.
                 decision.skip = false;
@@ -3133,6 +3160,7 @@ namespace dxvk {
             if (channel->reprepare) {
               channel->reprepare = false;
               ++reprepareEpoch;
+              lostAll = true;
             }
           }
           for (const translator::Channel::Result& result : results) {
@@ -3338,8 +3366,28 @@ namespace dxvk {
         }
       }
 
+      void D3D9FrontendApp::retain(uint64_t handle, uint32_t token, bool on) {
+        finishDecisions();
+        const auto found = m_impl->byHandle.find(handle);
+        if (found == m_impl->byHandle.end()) {
+          return;   // dropHandle has ended it
+        }
+        const auto object = m_impl->objects.find(found->second);
+        if (object != m_impl->objects.end()) {
+          object->second.keepToken = on ? token : 0;
+          m_impl->batch->retains.push_back({ handle, on });
+        }
+      }
+
+      std::vector<uint32_t> D3D9FrontendApp::takeLostTokens(bool& all) {
+        finishDecisions();
+        all = std::exchange(m_impl->lostAll, false);
+        return std::exchange(m_impl->lostTokens, {});
+      }
+
       void D3D9FrontendApp::onDeviceReset() {
         finishDecisions();
+        m_impl->lostAll = true;
         m_impl->onDeviceReset();
       }
 

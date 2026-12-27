@@ -583,6 +583,18 @@ namespace dxvk {
       */
     void onReset();
 
+    // The game's side of drawing unchanged objects once (exports RtxKeep* in d3d9_main.cpp). The game numbers its static
+    // objects and draws each one between keepBegin and keepEnd. Once every draw of a number has been the same for a few
+    // frames, its state turns to 1: the scene shows the objects without a draw, until the game drops the number, or the
+    // state returns to 0, after which the game has to draw it again. D3D9 thread only.
+    static constexpr uint32_t kKeepTokens = 65536;
+    static uint8_t* keepStates();
+    static D3D9Rtx* keepInstance();
+    void keepBegin(uint32_t token);
+    void keepEnd();
+    void keepDrop(uint32_t token, bool changed = true);
+    void keepReset();
+
     /**
       * \brief: Signal that we're about to present the image.
       */
@@ -1371,6 +1383,19 @@ namespace dxvk {
       Decided    // Decided from the stored preparation, but the scene wants the draw, so it is prepared too
     };
     fast_unordered_cache<ReusableDraw> m_reusableDraws;
+    struct KeptDraws {
+      std::vector<uint64_t> handles;   // retained while the token's state is 1
+      uint32_t steady = 0;             // draws in a row that were the same
+    };
+    std::vector<KeptDraws> m_keptDraws;
+    std::vector<uint64_t> m_keepHandles;   // of the token being drawn
+    uint32_t m_keepToken = 0;
+    uint32_t m_keepDrawCount = 0;
+    uint32_t m_keepReused = 0;
+    uint32_t m_keepCount = 0;
+    uint32_t m_keepLost = 0;
+    uint32_t m_keepFrame = 0;
+    void keepEndFrame();
     uint32_t m_reuseFrame = 2;
     // The draw being prepared. The key is kEmptyHash when the draw cannot be reused.
     XXH64_hash_t m_reuseKey = kEmptyHash;

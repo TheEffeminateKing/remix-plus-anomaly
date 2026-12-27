@@ -2484,10 +2484,17 @@ namespace dxvk {
     return Staged(block, dest);
   }
 
+  namespace {
+    constexpr uint32_t kKeepSteadyDraws = 6;
+    uint8_t g_keepStates[D3D9Rtx::kKeepTokens] = {};
+    D3D9Rtx* g_pKeepInstance = nullptr;
+  }
+
   void D3D9Rtx::Initialize() {
 #if REMIX_D3D9_FRONTEND
     // D3D9 frontend: the app-thread half reads what the CS-thread half did with its handovers.
     m_frontendApp.connect(m_frontend);
+    g_pKeepInstance = this;
 #endif
 
     m_vsVertexCaptureData = m_parent->CreateConstantBuffer(false,
@@ -6745,6 +6752,7 @@ namespace dxvk {
 
 #if REMIX_D3D9_FRONTEND
     const perf::ApiScope perfPrepareScope { perf::Api::D3D9PrepareRT }; // [PerfApi] rtx.profile.detailedLogging
+    m_keepDrawCount += m_keepToken != 0 ? 1 : 0;
     m_parent->PrepareTextures();
 
     IndexContext indices;
@@ -7562,6 +7570,90 @@ namespace dxvk {
     m_pLastReused = &draw;
   }
 
+  uint8_t* D3D9Rtx::keepStates() {
+    return g_keepStates;
+  }
+
+  D3D9Rtx* D3D9Rtx::keepInstance() {
+    return g_pKeepInstance;
+  }
+
+  void D3D9Rtx::keepBegin(uint32_t token) {
+    if (m_keptDraws.empty()) {
+      m_keptDraws.resize(kKeepTokens);
+    }
+    m_keepToken = token < kKeepTokens ? token : 0;
+    m_keepDrawCount = 0;
+    m_keepReused = 0;
+    m_keepHandles.clear();
+  }
+
+  void D3D9Rtx::keepEnd() {
+    const uint32_t token = std::exchange(m_keepToken, 0);
+    if (token == 0) {
+      return;
+    }
+    KeptDraws& kept = m_keptDraws[token];
+    const bool same = m_keepDrawCount != 0 && m_keepReused == m_keepDrawCount;
+    if (g_keepStates[token] != 0) {
+      // Drawn again to see whether it still is what the scene shows.
+      if (!same || m_keepHandles != kept.handles) {
+        ++m_keepLost;
+        keepDrop(token);
+      }
+      return;
+    }
+    kept.steady = same ? kept.steady + 1 : 0;
+    if (kept.steady < kKeepSteadyDraws || m_keepHandles.size() != m_keepDrawCount) {
+      return;
+    }
+    kept.handles = m_keepHandles;
+    for (const uint64_t handle : kept.handles) {
+      m_frontendApp.retain(handle, token, true);
+    }
+    g_keepStates[token] = 1;
+    ++m_keepCount;
+  }
+
+  void D3D9Rtx::keepDrop(uint32_t token, bool changed) {
+    if (token == 0 || token >= m_keptDraws.size()) {
+      return;
+    }
+    KeptDraws& kept = m_keptDraws[token];
+    if (g_keepStates[token] != 0) {
+      for (const uint64_t handle : kept.handles) {
+        m_frontendApp.retain(handle, token, false);
+      }
+      g_keepStates[token] = 0;
+      --m_keepCount;
+    }
+    kept.handles.clear();
+    // An object that only left the view is kept again after one unchanged draw.
+    kept.steady = changed ? 0 : kKeepSteadyDraws - 1;
+  }
+
+  void D3D9Rtx::keepReset() {
+    for (uint32_t token = 1; token < m_keptDraws.size(); ++token) {
+      keepDrop(token);
+    }
+  }
+
+  void D3D9Rtx::keepEndFrame() {
+    bool all = false;
+    const std::vector<uint32_t> lost = m_frontendApp.takeLostTokens(all);
+    for (const uint32_t token : lost) {
+      keepDrop(token);
+    }
+    m_keepLost += uint32_t(lost.size());
+    if (all) {
+      keepReset();
+    }
+    if (++m_keepFrame % 600 == 0 && m_keepCount + m_keepLost != 0) {
+      Logger::info(str::format("[KeepStatic] objects shown without a draw ", m_keepCount, ", drawn again in the last 600 frames because something changed ", m_keepLost));
+      m_keepLost = 0;
+    }
+  }
+
   bool D3D9Rtx::tryReuseDraw(const IndexContext& indexContext, const VertexContext vertexContext[caps::MaxStreams],
                              const DrawContext& drawContext, PrepareDrawFlags& flags) {
     m_reuseDraw.captureSlot = kEmptyHash;
@@ -7640,6 +7732,9 @@ namespace dxvk {
     // of a draw with a known place.
     translator::DrawInputs& in = stored.in;
     in.reach = std::numeric_limits<float>::infinity();
+    if (m_keepToken != 0 && (keepStates()[m_keepToken] != 0 || m_keptDraws[m_keepToken].steady + 1 >= kKeepSteadyDraws)) {
+      stored.decideLater = false;   // the object's handle is needed now
+    }
     decideFrontendInputs(in, vertexContext, drawContext, 0, &stored.prepared, &stored.keys, &stored.decideLater);
     if (!m_frontendDecision.skip) {
       // The preparation runs now, and finds the mesh not sent yet.
@@ -7654,6 +7749,12 @@ namespace dxvk {
       m_parent->EmitCs([textureHash = XXH64_hash_t(stored.prepared.colorTextureHash)](DxvkContext* ctx) {
         frontend::SceneInterface { *static_cast<RtxContext*>(ctx) }.reportAssetUse(frontend::AssetUse::Material, textureHash);
       });
+    }
+    if (m_keepToken != 0) {
+      ++m_keepReused;
+      if (m_frontendDecision.retainable != 0) {
+        m_keepHandles.push_back(m_frontendDecision.retainable);
+      }
     }
     linkReusedDraw(stored);
     m_drawReuse = DrawReuse::Reused;
@@ -8056,6 +8157,7 @@ namespace dxvk {
     trimCaptureBufferPool();
 #if REMIX_D3D9_FRONTEND
     m_frontendApp.endFrame();
+    keepEndFrame();
 #endif
 
     sampleThreadCpuForPerfLog();

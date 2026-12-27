@@ -60,6 +60,8 @@
 // The G-buffer bit (1) of rtx.alphaBake.softwareOmmTraversal, which covers ray query primary and PSR resolves.
 #undef SOFT_OMM_TRAVERSAL_PASS_ID
 #define SOFT_OMM_TRAVERSAL_PASS_ID SOFT_OMM_TRAVERSAL_PASS_GBUFFER
+#undef RESOLVE_CUTOUT_SKIP_MODE
+#define RESOLVE_CUTOUT_SKIP_MODE cb.primaryCutoutSkip
 
 #ifndef GBUFFER_FEATURE_DLSSRR
 #define GBUFFER_FEATURE_DLSSRR 1

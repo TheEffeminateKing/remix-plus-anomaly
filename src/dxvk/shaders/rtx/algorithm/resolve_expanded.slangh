@@ -39,6 +39,12 @@
 #define SOFT_OMM_TRAVERSAL_PASS_ID SOFT_OMM_TRAVERSAL_PASS_OTHER
 #endif
 
+// How a file's resolve loops pass the holes of alpha-tested surfaces (rtx.ptPerformance.primaryCutoutSkip).
+// geometry_resolver.slangh sets it to the option, everything else keeps the hit function's own test.
+#ifndef RESOLVE_CUTOUT_SKIP_MODE
+#define RESOLVE_CUTOUT_SKIP_MODE 0u
+#endif
+
 // Use this macro as the 'segmentHitDistance' parameter to the RESOLVE_XX macros when shortening the ray is unnecessary
 #define SEGMENT_HIT_DISTANCE_UNUSED 0
 
@@ -223,6 +229,14 @@ uint resolveIterationRayFlags(uint flags, uint8_t interactionIteration, bool las
       {                                                                                   \
         softOmmTraceFlags = softOmmResolveFlags(SOFT_OMM_RESOLVE_PASS_ID, softOmmRequestedFlags, softOmmSkipMode); \
       }                                                                                   \
+      /* rtx.ptPerformance.primaryCutoutSkip, only where the loop would trace FORCE_OPAQUE */\
+      const uint cutoutSkipMode = (softOmmTraversalMode == SOFT_OMM_TRAVERSAL_NONE &&     \
+        softOmmSkipMode == SOFT_OMM_SKIP_NONE && (softOmmTraceFlags & RAY_FLAG_FORCE_OPAQUE) != 0u)\
+        ? uint(RESOLVE_CUTOUT_SKIP_MODE) : 0u;                                            \
+      if (cutoutSkipMode == 1u)                                                           \
+      {                                                                                   \
+        softOmmTraceFlags &= ~uint(RAY_FLAG_FORCE_OPAQUE);                                \
+      }                                                                                   \
       rayQuery.TraceRayInline(                                                            \
         topLevelAS,                                                                       \
         softOmmTraceFlags,                                                                \
@@ -232,6 +246,16 @@ uint resolveIterationRayFlags(uint flags, uint8_t interactionIteration, bool las
                                                                                           \
       while (rayQuery.Proceed())                                                          \
       {                                                                                   \
+        if (cutoutSkipMode == 1u && rayQuery.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)\
+        {                                                                                 \
+          RayHitInfo cutoutHitInfo;                                                       \
+          RAY_HIT_INFO_CREATE_RAY_QUERY_CANDIDATE(cutoutHitInfo, rayQuery)                \
+          cutoutHitInfo.hitDistance -= resolveSegmentStartDistance;                       \
+          if (!resolveHitIsCutoutHole(cutoutHitInfo, payload))                            \
+          {                                                                               \
+            rayQuery.CommitNonOpaqueTriangleHit();                                        \
+          }                                                                               \
+        }                                                                                 \
         if (softOmmTraversalMode != SOFT_OMM_TRAVERSAL_NONE)                              \
         {                                                                                 \
           if (rayQuery.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)                  \
@@ -246,6 +270,33 @@ uint resolveIterationRayFlags(uint flags, uint8_t interactionIteration, bool las
         }                                                                                 \
       };                                                                                  \
                                                                                           \
+      if (cutoutSkipMode == 2u)                                                           \
+      {                                                                                   \
+        RayDesc cutoutRay = currentRay;                                                   \
+        for (uint cutoutSkips = 0u; cutoutSkips < 64u && rayQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT; ++cutoutSkips)\
+        {                                                                                 \
+          const float cutoutHitDistance = rayQuery.CommittedRayT();                       \
+          RayHitInfo cutoutHitInfo;                                                       \
+          cutoutHitInfo.hasHit = true;                                                    \
+          cutoutHitInfo.hitDistance = cutoutHitDistance - resolveSegmentStartDistance;    \
+          cutoutHitInfo.barycentricCoordinates = barycentricsToUint(rayQuery.CommittedTriangleBarycentrics());\
+          cutoutHitInfo.primitiveIndex = rayQuery.CommittedPrimitiveIndex();              \
+          cutoutHitInfo.customIndex = rayQuery.CommittedInstanceID();                     \
+          cutoutHitInfo.geometryIndex = rayQuery.CommittedGeometryIndex();                \
+          cutoutHitInfo.frontHit = rayQuery.CommittedTriangleFrontFace();                 \
+          if (!canRayContinue(cutoutHitDistance) ||                                       \
+              calcRayContinueMinDistance(cutoutHitDistance) > cutoutRay.TMax ||           \
+              !resolveHitIsCutoutHole(cutoutHitInfo, payload))                            \
+          {                                                                               \
+            break;                                                                        \
+          }                                                                               \
+          cutoutRay.TMin = calcRayContinueMinDistance(cutoutHitDistance);                 \
+          rayQuery.TraceRayInline(topLevelAS, softOmmTraceFlags, uint(payload.rayMask), cutoutRay);\
+          while (rayQuery.Proceed())                                                      \
+          {                                                                               \
+          };                                                                              \
+        }                                                                                 \
+      }                                                                                   \
       if (softOmmSkipMode != SOFT_OMM_SKIP_NONE)                                          \
       {                                                                                   \
         RayDesc softOmmRay = currentRay;                                                  \
@@ -406,6 +457,14 @@ uint resolveIterationRayFlags(uint flags, uint8_t interactionIteration, bool las
       {                                                                                   \
         softOmmTraceFlags = softOmmResolveFlags(SOFT_OMM_RESOLVE_PASS_ID, softOmmRequestedFlags, softOmmSkipMode); \
       }                                                                                   \
+      /* rtx.ptPerformance.primaryCutoutSkip, only where the loop would trace FORCE_OPAQUE */\
+      const uint cutoutSkipMode = (softOmmTraversalMode == SOFT_OMM_TRAVERSAL_NONE &&     \
+        softOmmSkipMode == SOFT_OMM_SKIP_NONE && (softOmmTraceFlags & RAY_FLAG_FORCE_OPAQUE) != 0u)\
+        ? uint(RESOLVE_CUTOUT_SKIP_MODE) : 0u;                                            \
+      if (cutoutSkipMode == 1u)                                                           \
+      {                                                                                   \
+        softOmmTraceFlags &= ~uint(RAY_FLAG_FORCE_OPAQUE);                                \
+      }                                                                                   \
       rayQuery.TraceRayInline(                                                            \
         topLevelAS,                                                                       \
         softOmmTraceFlags,                                                                \
@@ -415,6 +474,16 @@ uint resolveIterationRayFlags(uint flags, uint8_t interactionIteration, bool las
                                                                                           \
       while (rayQuery.Proceed())                                                          \
       {                                                                                   \
+        if (cutoutSkipMode == 1u && rayQuery.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)\
+        {                                                                                 \
+          RayHitInfo cutoutHitInfo;                                                       \
+          RAY_HIT_INFO_CREATE_RAY_QUERY_CANDIDATE(cutoutHitInfo, rayQuery)                \
+          cutoutHitInfo.hitDistance -= resolveSegmentStartDistance;                       \
+          if (!resolveHitIsCutoutHole(cutoutHitInfo, payload))                            \
+          {                                                                               \
+            rayQuery.CommitNonOpaqueTriangleHit();                                        \
+          }                                                                               \
+        }                                                                                 \
         if (softOmmTraversalMode != SOFT_OMM_TRAVERSAL_NONE)                              \
         {                                                                                 \
           if (rayQuery.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)                  \
@@ -429,6 +498,33 @@ uint resolveIterationRayFlags(uint flags, uint8_t interactionIteration, bool las
         }                                                                                 \
       };                                                                                  \
                                                                                           \
+      if (cutoutSkipMode == 2u)                                                           \
+      {                                                                                   \
+        RayDesc cutoutRay = currentRay;                                                   \
+        for (uint cutoutSkips = 0u; cutoutSkips < 64u && rayQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT; ++cutoutSkips)\
+        {                                                                                 \
+          const float cutoutHitDistance = rayQuery.CommittedRayT();                       \
+          RayHitInfo cutoutHitInfo;                                                       \
+          cutoutHitInfo.hasHit = true;                                                    \
+          cutoutHitInfo.hitDistance = cutoutHitDistance - resolveSegmentStartDistance;    \
+          cutoutHitInfo.barycentricCoordinates = barycentricsToUint(rayQuery.CommittedTriangleBarycentrics());\
+          cutoutHitInfo.primitiveIndex = rayQuery.CommittedPrimitiveIndex();              \
+          cutoutHitInfo.customIndex = rayQuery.CommittedInstanceID();                     \
+          cutoutHitInfo.geometryIndex = rayQuery.CommittedGeometryIndex();                \
+          cutoutHitInfo.frontHit = rayQuery.CommittedTriangleFrontFace();                 \
+          if (!canRayContinue(cutoutHitDistance) ||                                       \
+              calcRayContinueMinDistance(cutoutHitDistance) > cutoutRay.TMax ||           \
+              !resolveHitIsCutoutHole(cutoutHitInfo, payload))                            \
+          {                                                                               \
+            break;                                                                        \
+          }                                                                               \
+          cutoutRay.TMin = calcRayContinueMinDistance(cutoutHitDistance);                 \
+          rayQuery.TraceRayInline(topLevelAS, softOmmTraceFlags, uint(payload.rayMask), cutoutRay);\
+          while (rayQuery.Proceed())                                                      \
+          {                                                                               \
+          };                                                                              \
+        }                                                                                 \
+      }                                                                                   \
       if (softOmmSkipMode != SOFT_OMM_SKIP_NONE)                                          \
       {                                                                                   \
         RayDesc softOmmRay = currentRay;                                                  \

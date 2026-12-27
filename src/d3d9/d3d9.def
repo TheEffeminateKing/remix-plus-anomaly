@@ -22,3 +22,8 @@ EXPORTS
   Direct3DCreate9Ex @38
 
   QueryFeatureVersion @39
+  RtxKeepStates
+  RtxKeepBegin
+  RtxKeepEnd
+  RtxKeepDrop
+  RtxKeepReset

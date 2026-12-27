@@ -46,3 +46,15 @@ specific to this repository; `git diff 4995b85b3` shows it.
 As for Remix Plus, see [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md). Clone with `--recursive`.
 
 `d3d9.dll` and the shaders in `numos/spirv` belong together. Install both, or the sky falls back to the game's own without a message.
+
+## This branch: test build r35b
+
+r34d plus three additions, all off by default. With the default settings no speed gain over r34d is known. The full test round is not
+finished for this build.
+
+1. **Keep static scenery** (exports `RtxKeepStates`, `RtxKeepBegin`, `RtxKeepEnd`, `RtxKeepDrop`, `RtxKeepReset`): unchanged scenery is not
+   drawn again each frame. It does nothing without a matching No Culling DLL, which is not published, and works with the xrRazom 1.5 exe
+   only. Two unexplained hitches of about 0.2 s were seen with it on. Co-op is untested.
+2. **`rtx.preferFastTraceForDeformingBlas`** (`False`): measured, no gain. Leave it off.
+3. **`rtx.ptPerformance.primaryCutoutSkip`** (`0`): camera rays pass the holes in leaves, grass and fences without a full surface hit each.
+   Measured slower on an RTX 3080, by 1.1 to 2.5 ms, with the same picture. Leave it at 0. Not measured on newer cards.

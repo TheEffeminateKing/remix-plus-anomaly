@@ -269,6 +269,50 @@ bool evaluateTranslucentApproximations(
   return false;
 }
 
+// rtx.ptPerformance.primaryCutoutSkip. Returns whether a hit is a hole of an alpha-tested surface, which resolveVertex
+// would continue past without any other effect. It reads the same opacity as resolveVertex, without the rest of the
+// material. Every surface it cannot decide alone (clip planes, moved texture coordinates, eyes) returns false and
+// goes to the hit function as before.
+bool resolveHitIsCutoutHole<T : IBasePayloadState>(RayHitInfo rayHitInfo, T resolveVertexState)
+{
+  if (calculateMaterialType(rayHitInfo) != surfaceMaterialTypeOpaque)
+  {
+    return false;
+  }
+
+  const uint surfaceIndex = calculateSurfaceIndex(rayHitInfo);
+  Surface surface = surfaces[surfaceIndex];
+  if (!(surface.isBlendingDisabled || surface.isBlendedCutout) || surface.isFullyOpaque || surface.isClipPlaneEnabled ||
+      surface.isHexTiled || uint(surface.texcoordGenerationMode) != uint(TexGenMode::None))
+  {
+    return false;
+  }
+
+  const OpaqueSurfaceMaterial opaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(surfaceMaterials[surfaceIndex]);
+  if (opaqueSurfaceMaterial.hasValidDisplacement())
+  {
+    return false;
+  }
+
+  // Not needed for the opacity.
+  surface.previousPositionBufferIndex = BINDING_INDEX_INVALID;
+  surface.prevObjectToWorld = mat4x3(1.f, 0.f, 0.f, 0.f,  0.f, 1.f, 0.f, 0.f,  0.f, 0.f, 1.f, 0.f);
+  surface.normalBufferIndex = BINDING_INDEX_INVALID;
+  surface.normalObjectToWorld = getIdentityMatrix();
+
+  Ray ray;
+  ray.origin = resolveVertexState.origin;
+  ray.coneRadius = resolveVertexState.coneRadius;
+  ray.spreadAngle = cb.screenSpacePixelSpreadHalfAngle;
+  ray.direction = resolveVertexState.direction;
+  ray.tMax = floatMax;
+
+  const RayInteraction rayInteraction = rayInteractionCreate(ray, rayHitInfo);
+  const SurfaceInteraction surfaceInteraction = surfaceInteractionCreate<SurfaceIgnoreTangents>(surface, rayInteraction, ray);
+
+  return opaqueSurfaceMaterialInteractionCalcOpacity(opaqueSurfaceMaterial, surface, surfaceInteraction) <= cb.resolveTransparencyThreshold;
+}
+
 // Resolve Functions
 
 // Handles updating of the resolve state after each iteration when resolving is intended to continue.

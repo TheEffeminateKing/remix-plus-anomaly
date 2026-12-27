@@ -1020,6 +1020,7 @@ namespace dxvk {
     const uint32_t optClusterYoungFrames = RtxOptions::clusterYoungFrames();
     const uint32_t optClusterFoldsPerFrame = std::max(RtxOptions::clusterFoldsPerFrame(), 1u);
     const bool optPreferFastTraceForStaticBlas = RtxOptions::preferFastTraceForStaticBlas();
+    const bool optPreferFastTraceForDeformingBlas = RtxOptions::preferFastTraceForDeformingBlas();
     const uint32_t optMaxBlasRefitsBeforeRebuild = RtxOptions::maxBlasRefitsBeforeRebuild();
     const bool optSeparateUnordered = RtxOptions::enableSeparateUnorderedApproximations();
     const uint32_t optChronicDirtyFrames = RtxOptions::ownBlasForChronicallyDirtyFrames();
@@ -2168,6 +2169,7 @@ namespace dxvk {
           const XXH64_hash_t boundOpacityMicromapHash = m_dynamicOmmScratch[uniqueBlasIdx].boundHash;
           const bool forceRebuild = m_dynamicOmmScratch[uniqueBlasIdx].forceRebuild;
           blasEntry->buildGeometries[0].geometry.triangles.transformData.deviceAddress = 0;
+          const bool fastTraceRefit = optPreferFastTraceForDeformingBlas && blasEntry->input.getSkinningState().numBones == 0;
           const bool useFastTrace = optPreferFastTraceForStaticBlas &&
             blasEntry->input.getSkinningState().numBones == 0 &&
             blasEntry->frameCreated != kInvalidFrameIndex &&
@@ -2177,7 +2179,8 @@ namespace dxvk {
           buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
           buildInfo.flags = (useFastTrace
               ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
-              : (VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR))
+              : ((fastTraceRefit ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR) |
+                 VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR))
             | optExtraBlasFlags;
           buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
           buildInfo.geometryCount = 1;
@@ -2258,6 +2261,7 @@ namespace dxvk {
       // every frame). If it starts changing, the flag mismatch fails validateUpdateMode below and
       // the BLAS is rebuilt with refit-able flags.
       // "Not refit" = its vertex data has not changed since the frame it was created.
+      const bool fastTraceRefit = optPreferFastTraceForDeformingBlas && blasEntry->input.getSkinningState().numBones == 0;
       const bool useFastTrace = optPreferFastTraceForStaticBlas &&
         blasEntry->input.getSkinningState().numBones == 0 &&
         blasEntry->frameCreated != kInvalidFrameIndex &&
@@ -2268,7 +2272,8 @@ namespace dxvk {
       buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
       buildInfo.flags = (useFastTrace
           ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
-          : (VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR))
+          : ((fastTraceRefit ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR) |
+                 VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR))
         | optExtraBlasFlags;
       buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
       buildInfo.geometryCount = 1;

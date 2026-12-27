@@ -77,6 +77,13 @@ namespace dxvk {
       };
       std::vector<uint64_t> seen;        // scene-owned objects drawn this frame (unchanged, moved or updated)
       std::vector<Move> moves;
+      // Scene-owned objects the game stops drawing while nothing about them changes (rtxKeep): they count as drawn in
+      // every frame from the first entry (on) to the next one (off).
+      struct Retain {
+        uint64_t handle;
+        bool on;
+      };
+      std::vector<Retain> retains;
       std::vector<uint64_t> destroys;    // scene-owned objects whose draw changed, or that the scene handed back
       // Scene-owned decals whose rank in this frame's draw order changed, or that were built or rebuilt (DecalRank).
       struct SortOrder {
@@ -88,7 +95,7 @@ namespace dxvk {
       std::vector<FogRecord> fogOrder;
 
       bool empty() const {
-        return seen.empty() && moves.empty() && destroys.empty() && sortOrders.empty() && fogOrder.empty();
+        return seen.empty() && retains.empty() && moves.empty() && destroys.empty() && sortOrders.empty() && fogOrder.empty();
       }
     };
 

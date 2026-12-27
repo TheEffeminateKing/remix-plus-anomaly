@@ -148,6 +148,13 @@ namespace dxvk {
                     "without reading its texture, and the indirect rays themselves keep the alpha test. This keeps the light "
                     "that falls through foliage.",
                     args.minValue = 0.0f, args.maxValue = 1.0f);
+    RTX_OPTION_ARGS("rtx.ptPerformance", int, primaryCutoutSkip, 0,
+                    "How camera rays pass the holes of alpha-tested surfaces such as leaves, grass and fences.\n"
+                    "0 = Every hole is a full surface hit, which uses up one of rtx.primaryRayMaxInteractions.\n"
+                    "1 = Holes are tested while the ray is traced, so one ray passes all of them.\n"
+                    "2 = The ray restarts behind each hole, but only the texture's opacity is read there.\n"
+                    "1 and 2 do not use up interactions for holes, so dense foliage is never cut short. Ray query G-buffer only.",
+                    args.minValue = 0, args.maxValue = 2);
     RTX_OPTION("rtx.ptPerformance", bool, indirectSkyHazeTable, true,
                "Indirect rays that reach the NUMOS sky read the colour of the haze's fog from a table baked once per frame for "
                "the camera, instead of lighting the fog for every ray. How much fog a ray passes is still computed per ray. "

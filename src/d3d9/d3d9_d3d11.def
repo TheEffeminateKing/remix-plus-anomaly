@@ -22,6 +22,11 @@ EXPORTS
   Direct3DCreate9Ex @38
 
   QueryFeatureVersion @39
+  RtxKeepStates
+  RtxKeepBegin
+  RtxKeepEnd
+  RtxKeepDrop
+  RtxKeepReset
 
 ; D3D11 / DXGI entry points. This module hosts those frontends too so that
 ; the game's D3D11 device and Remix's D3D9 device can share one DxvkDevice;

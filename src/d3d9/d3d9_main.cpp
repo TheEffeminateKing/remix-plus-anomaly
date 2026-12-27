@@ -150,6 +150,24 @@ extern "C" {
     dxvk::RtxSessionLog::logShutdown(reason);
   }
 
+  // D3D9Rtx::keepBegin and the functions after it, for a game-side module that leaves out unchanged objects.
+  DLLEXPORT uint8_t* RtxKeepStates(uint32_t* pCount) {
+    *pCount = dxvk::D3D9Rtx::kKeepTokens;
+    return dxvk::D3D9Rtx::keepInstance() != nullptr ? dxvk::D3D9Rtx::keepStates() : nullptr;
+  }
+  DLLEXPORT void RtxKeepBegin(uint32_t token) {
+    dxvk::D3D9Rtx::keepInstance()->keepBegin(token);
+  }
+  DLLEXPORT void RtxKeepEnd() {
+    dxvk::D3D9Rtx::keepInstance()->keepEnd();
+  }
+  DLLEXPORT void RtxKeepDrop(uint32_t token) {
+    dxvk::D3D9Rtx::keepInstance()->keepDrop(token, false);
+  }
+  DLLEXPORT void RtxKeepReset() {
+    dxvk::D3D9Rtx::keepInstance()->keepReset();
+  }
+
   DLLEXPORT uint64_t __stdcall QueryFeatureVersion(version::Feature feat) {
     static_assert(strings_equal(__func__, version::QueryFuncName));
     static_assert(std::is_same_v< decltype(&QueryFeatureVersion), version::QueryFunc >);

@@ -640,6 +640,10 @@ struct RaytraceArgs {
   // secondary shadow ray with this probability, and stay alpha-tested for the indirect rays.
   float secondaryAlphaCoverage;
 
+  // rtx.ptPerformance.primaryCutoutSkip: how the G-buffer resolve loops pass the holes of alpha-tested surfaces
+  // (resolve_expanded.slangh). 0 = the hit function rejects them, 1 = inside the ray query, 2 = a re-trace before the hit function.
+  uint primaryCutoutSkip;
+
   // NOTE: Add structs to the top section of RaytraceArgs, not the bottom.
   // NOTE: bool does not work in debug builds, use uint instead.
 };
