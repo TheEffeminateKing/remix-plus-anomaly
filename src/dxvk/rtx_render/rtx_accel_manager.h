@@ -127,6 +127,7 @@ class AccelManager : public CommonDeviceObject {
     uint64_t totalPrimitives = 0;   // for rtx.maxPrimsPerMergedBucket
     // The cluster key every member shares, and the youngest member's creation frame.
     BlasBucketKey clusterKey {};
+    Vector3 origin { 0.f, 0.f, 0.f };  // the point the members' positions are relative to (rtx.viewModel.cameraRelative)
     uint32_t youngestCreatedFrame = 0;
     // A member would be keyed volatile again after a fold (skinned), so folding would only rebuild the bucket as it is.
     bool clusterNoFold = false;

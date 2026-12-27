@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
 
 #include "dxvk_device.h"
 #include "dxvk_memory.h"
@@ -902,10 +903,14 @@ DxvkMemory::DxvkMemory() { }
       }
       type->chunkOrder.emplace_back(chunk.getFreeBytes(), i);
     }
-    std::sort(type->chunkOrder.begin(), type->chunkOrder.end());
+    // One of the first chunks nearly always has room, so the order comes from a heap and not from a full sort.
+    std::make_heap(type->chunkOrder.begin(), type->chunkOrder.end(), std::greater<>());
 
-    for (const auto& entry : type->chunkOrder) {
-      DxvkMemory memory = type->chunks[entry.second]->alloc(flags, size, align, hints, category);
+    while (!type->chunkOrder.empty()) {
+      std::pop_heap(type->chunkOrder.begin(), type->chunkOrder.end(), std::greater<>());
+      const uint32_t index = type->chunkOrder.back().second;
+      type->chunkOrder.pop_back();
+      DxvkMemory memory = type->chunks[index]->alloc(flags, size, align, hints, category);
       if (memory) {
         return memory;
       }

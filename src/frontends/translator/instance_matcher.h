@@ -30,6 +30,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../../util/util_fast_cache.h"
+#include "../../util/util_frame_hash_map.h"
 #include "../../util/util_vector.h"
 #include "../../util/xxHash/xxhash.h"
 
@@ -80,6 +82,8 @@ namespace dxvk {
         bool reused = false;
         Vector3 previousPosition;
         XXH64_hash_t previousMaterial = 0;
+        // Out: where the slot is in memory, to load it early for the object's next draw. Never read through: it can be gone.
+        const void* pSlotAddress = nullptr;
         // Out: the candidates skipped for another material.
         uint32_t materialRejects = 0;
         // Out: the stale candidates skipped for another content signature (shapeFirst).
@@ -126,21 +130,21 @@ namespace dxvk {
       static constexpr size_t kContentNearLimit = 256;
 
       // Takes slot out of list key of lists.
-      static void unlist(std::unordered_map<XXH64_hash_t, std::vector<uint32_t>>& lists, XXH64_hash_t key, uint32_t slot);
+      static void unlist(fast_unordered_cache<std::vector<uint32_t>>& lists, XXH64_hash_t key, uint32_t slot);
 
       // Per key, the last draw of each slot. Slots outlive frames without a draw, so an object that was culled for a
       // while finds its own slot again.
-      std::unordered_map<XXH64_hash_t, std::vector<PositionSlot>> m_slots;
+      fast_unordered_cache<std::vector<PositionSlot>> m_slots;
       // This frame, per key: no free slot is below the cursor.
-      std::unordered_map<XXH64_hash_t, uint32_t> m_slotCursors;
+      FrameHashMap<uint32_t> m_slotCursors;
       // This frame, per key: the draws so far.
-      std::unordered_map<XXH64_hash_t, uint32_t> m_occurrence;
+      FrameHashMap<uint32_t> m_occurrence;
       // The valid slots whose last draw had a content (Query::content), by key, content and signature, and by those and
       // the exact position, each in the order the slots joined it.
-      std::unordered_map<XXH64_hash_t, std::vector<uint32_t>> m_contentSlots;
-      std::unordered_map<XXH64_hash_t, std::vector<uint32_t>> m_exactSlots;
+      fast_unordered_cache<std::vector<uint32_t>> m_contentSlots;
+      fast_unordered_cache<std::vector<uint32_t>> m_exactSlots;
       // This frame, per content and exact position: the draws so far.
-      std::unordered_map<XXH64_hash_t, uint32_t> m_exactOccurrence;
+      FrameHashMap<uint32_t> m_exactOccurrence;
     };
 
   } // namespace translator

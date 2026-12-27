@@ -135,8 +135,23 @@ namespace dxvk {
                     "surface it passed. Closer alpha-tested surfaces keep the alpha test. Distant foliage then stops "
                     "rays at its first leaf, which saves the rays that would continue through its gaps, and indirect "
                     "light that passes through distant foliage gets darker. 0 turns it off. It has no effect on NVIDIA "
-                    "GPUs, and while rtx.ptPerformance.indirectAlphaAsOpaque makes every alpha-tested surface solid.",
+                    "GPUs without rtx.ptPerformance.indirectAlphaOpaqueOnNvidia, and while rtx.ptPerformance.indirectAlphaAsOpaque makes every alpha-tested surface solid.",
                     args.minValue = 0.0f, args.maxValue = 100000.0f);
+    RTX_OPTION("rtx.ptPerformance", bool, indirectAlphaOpaqueOnNvidia, false,
+               "Lets rtx.ptPerformance.indirectAlphaOpaqueDistance work on NVIDIA GPUs too. It saves the most in scenes with "
+               "much foliage that has no opacity micromaps. The distance is only in meters while rtx.sceneScale is right for "
+               "the game.");
+    RTX_OPTION_ARGS("rtx.ptPerformance", float, indirectAlphaCoverage, 1.0f,
+                    "The share of an alpha-tested surface that is not holes, for the surfaces that "
+                    "rtx.ptPerformance.indirectAlphaOpaqueDistance or rtx.ptPerformance.indirectAlphaAsOpaque makes solid. "
+                    "Below 1, each secondary shadow ray is blocked by such a surface with this probability instead of always, "
+                    "without reading its texture, and the indirect rays themselves keep the alpha test. This keeps the light "
+                    "that falls through foliage.",
+                    args.minValue = 0.0f, args.maxValue = 1.0f);
+    RTX_OPTION("rtx.ptPerformance", bool, indirectSkyHazeTable, true,
+               "Indirect rays that reach the NUMOS sky read the colour of the haze's fog from a table baked once per frame for "
+               "the camera, instead of lighting the fog for every ray. How much fog a ray passes is still computed per ray. "
+               "Off lights the fog per ray, which is slower.");
     RTX_OPTION("rtx.ptPerformance", bool, indirectSimpleShading, false,
                "Shades the surfaces performance mode's indirect rays and SHARC radiance cache update rays hit from the albedo, "
                "opacity and emission textures only, at a coarser mip (rtx.ptPerformance.secondaryMipBias), without normal, "
@@ -281,7 +296,8 @@ namespace dxvk {
       if (indirectAlphaAsOpaque()) {
         return 0.0f;
       }
-      return !nvidiaGpu && indirectAlphaOpaqueDistance() > 0.0f ? indirectAlphaOpaqueDistance() : -1.0f;
+      const bool enabled = !nvidiaGpu || indirectAlphaOpaqueOnNvidia();
+      return enabled && indirectAlphaOpaqueDistance() > 0.0f ? indirectAlphaOpaqueDistance() : -1.0f;
     }
 
     // The primary light BVH candidate count while performance mode is on.

@@ -26,6 +26,15 @@ namespace dxvk {
     uint32_t decRef() {
       return --m_refCount;
     }
+
+    /**
+     * \brief Current reference count
+     *
+     * Only a holder that can tell no other thread takes a new reference can act on it.
+     */
+    uint32_t getRefCount() const {
+      return m_refCount.load();
+    }
     
   private:
     

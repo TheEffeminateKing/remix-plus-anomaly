@@ -289,6 +289,9 @@ public:
   // (translator::LifetimeFrame::keptCutFrame).
   static constexpr uint32_t kNoKeptCut = ~0u;
   uint32_t m_lastKeptCutFrame = kNoKeptCut;
+  // clearOnLevelUnload: frames since the last ray traced one, and whether the scene was cleared in that time.
+  uint32_t m_framesWithoutRaytracing = 0;
+  bool m_clearedForLevelUnload = false;
   // A camera cut that counts once the next frame confirms it, or kNoKeptCut, and the camera position before it.
   uint32_t m_pendingCutFrame = kNoKeptCut;
   Vector3 m_pendingCutFrom;
@@ -409,6 +412,8 @@ public:
   // Clears the scene after flushing the context and waiting for the GPU, if a clear was requested.
   // The context may be null only before anything has been rendered, and then the clear does not wait.
   void clearIfRequested(const Rc<DxvkContext>& ctx);
+  // CS thread, at the end of every frame. rtx.clearSceneOnLevelUnload: clears the scene once when the game unloads a level.
+  void clearOnLevelUnload(const Rc<DxvkContext>& ctx, bool raytracedThisFrame);
   // Unbinds the resources released by a clear() that had no context, such as the one during initialization.
   void releaseClearedBindings(DxvkContext& ctx) { m_accelManager.releaseClearedBindings(ctx); }
   // Clears only the ReplacementInstances whose buckets changed; unchanged RIs keep their

@@ -147,8 +147,19 @@ namespace dxvk {
       initializeRayReconstruction(ctx);
     }
 
+    // NGX needs a few hundred MiB of video memory, and creation fails without it. Without a feature nothing writes the
+    // output, so memory is handed back to the driver and creation is tried once more before DLSS-RR is replaced.
+    if (m_rayReconstructionContext && !m_rayReconstructionContext->isCreated()) {
+      m_device->waitForIdle();
+      m_device->getCommon()->memoryManager().freeUnusedChunks();
+      initializeRayReconstruction(ctx);
+    }
+
     // This frame's output stays unwritten, and the switch takes effect on the next frame.
-    if (!m_rayReconstructionContext) {
+    if (!m_rayReconstructionContext || !m_rayReconstructionContext->isCreated()) {
+      // Selecting DLSS again tries again.
+      mRecreate = true;
+      Logger::err("[DLSS-RR] could not start. This is usually a lack of free video memory: lower the game's texture quality.");
       RtxOptions::replaceFailedDlss(device(), "DLSS Ray Reconstruction");
       return;
     }

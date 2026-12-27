@@ -293,7 +293,19 @@ namespace dxvk {
       return false;
     }
 #ifdef _WIN32
-    const bool replaced = ::MoveFileExW(str::tows(temporary.c_str()).c_str(), m_path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    const std::wstring temporaryW = str::tows(temporary.c_str());
+    bool replaced = ::MoveFileExW(temporaryW.c_str(), m_path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!replaced) {
+      // A virtual file system, such as Mod Organizer 2's, can refuse the replacing move but allow writing over the file.
+      // The checksum in the header rejects a copy that was cut short.
+      const DWORD moveError = ::GetLastError();
+      replaced = ::CopyFileW(temporaryW.c_str(), m_path.c_str(), FALSE) != 0;
+      if (replaced) {
+        ::DeleteFileW(temporaryW.c_str());
+      } else {
+        Logger::warn(str::format("[PipelineCache] move failed with Windows error ", moveError, ", copy with ", ::GetLastError()));
+      }
+    }
 #else
     const bool replaced = std::rename(temporary.c_str(), path.c_str()) == 0;
 #endif

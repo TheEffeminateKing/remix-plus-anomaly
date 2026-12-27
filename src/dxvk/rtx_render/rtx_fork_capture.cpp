@@ -123,6 +123,33 @@ namespace fork_hooks {
 
     lssMat.enableOpacity = bEnableOpacity;
 
+    if (materialData.emitsLight()) {
+      lssMat.enableEmission = true;
+      lssMat.emissiveIntensity = materialData.emissiveIntensity;
+      for (uint32_t i = 0; i < 3; ++i) {
+        lssMat.emissiveColor[i] = materialData.shaderEmissionColor[i];
+      }
+      if (materialData.emissiveTexture.isValid() && materialData.emissiveTexture.getImageView() != nullptr) {
+        const Rc<DxvkImage>& emissiveImage = materialData.emissiveTexture.getImageView()->image();
+        if (colorTexture.isValid() && colorTexture.getImageView() != nullptr && colorTexture.getImageView()->image() == emissiveImage) {
+          lssMat.emissiveTexPath = lssMat.albedoTexPath;
+        } else {
+          try {
+            const std::string emissiveTexFilename(matName + "_emissive" + lss::ext::dds);
+            capturer.m_exporter.dumpImageToFile(ctx, BASE_DIR + lss::commonDirName::texDir, emissiveTexFilename, emissiveImage);
+            lssMat.emissiveTexPath = str::format(BASE_DIR + lss::commonDirName::texDir, emissiveTexFilename);
+          } catch (const std::exception& e) {
+            Logger::err(str::format("[GameCapturer] Failed to export emissive texture for material '", matName, "': ", e.what()));
+          }
+        }
+      }
+    } else if (rtInstance.surface.alphaState.emissiveBlend && RtxOptions::enableEmissiveBlendEmissiveOverride() && !lssMat.albedoTexPath.empty()) {
+      // Additive draws, such as a red dot, glow with their own texture (InstanceManager's emissive blend override).
+      lssMat.enableEmission = true;
+      lssMat.emissiveIntensity = RtxOptions::emissiveBlendOverrideEmissiveIntensity();
+      lssMat.emissiveTexPath = lssMat.albedoTexPath;
+    }
+
     // Sampler info is only available on the D3D9 path; API-submitted materials may have no sampler.
     const auto& sampler = materialData.getSampler();
     if (sampler != nullptr) {

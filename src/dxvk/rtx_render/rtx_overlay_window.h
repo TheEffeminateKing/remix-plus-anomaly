@@ -74,6 +74,11 @@ namespace fork_hooks {
 
     bool isOurForeground() const;
 
+    // Any thread. Says whether the Remix menu or the free camera window needs the mouse. A process has one raw mouse
+    // registration, which DirectInput and raw input games need for themselves, so in games that load Remix in their own
+    // process the overlay holds it only while it is wanted, and then gives it back.
+    void setMouseWanted(bool wanted);
+
     // Whether raw input (Path B, WM_INPUT on the overlay window) arrived within kRawInputRecencyMs.
     // overlayInputForward skips keyboard and mouse on the game WndProc fallback (Path A) while it did, so
     // ImGui never gets an event twice. When raw input goes silent, such as when the plugin HUD takes focus,
@@ -98,6 +103,9 @@ namespace fork_hooks {
 
   private:
     void windowThreadMain();
+
+    // Overlay thread only.
+    void updateMouseRegistration(bool wanted);
 
     void show();
     void hide();
@@ -126,5 +134,9 @@ namespace fork_hooks {
     std::atomic<uint64_t> m_lastRawMouseTickMs { 0 };
     std::atomic<int32_t> m_rawMouseRight { 0 };
     std::atomic<int32_t> m_rawMouseDown { 0 };
+
+    std::atomic<bool> m_mouseWanted { false };
+    // The game's own raw mouse registration while the overlay holds the mouse. Its usUsage is 0 when it had none.
+    RAWINPUTDEVICE m_gameMouse {};
   };
 }

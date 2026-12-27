@@ -2743,9 +2743,20 @@ namespace {
 
       auto devLock = remixDevice->LockDevice();
       emitLightAssetKey(remixDevice, info->pNext, handle);
-      remixDevice->EmitCs([cHandle = handle, cRtLight = *rtLight](dxvk::DxvkContext* ctx) {
+      std::optional<dxvk::Vector3> modulation;
+      uint32_t walked = 0;
+      for (auto* ext = static_cast<const remixapi_LightInfoModulationEXT*>(info->pNext);
+           ext != nullptr && walked < remixapi_discovery::kMaxChainLength;
+           ext = static_cast<const remixapi_LightInfoModulationEXT*>(ext->pNext), ++walked) {
+        // Only the header, which every extension shares, is read before the type is known.
+        if (ext->sType == REMIXAPI_STRUCT_TYPE_LIGHT_INFO_MODULATION_EXT) {
+          modulation = convert::tovec3(ext->scale);
+          break;
+        }
+      }
+      remixDevice->EmitCs([cHandle = handle, cRtLight = *rtLight, modulation](dxvk::DxvkContext* ctx) {
         auto& lightMgr = ctx->getCommonObjects()->getSceneManager().getLightManager();
-        lightMgr.addExternalLight(cHandle, cRtLight);
+        lightMgr.addExternalLight(cHandle, cRtLight, modulation);
       });
     }
 

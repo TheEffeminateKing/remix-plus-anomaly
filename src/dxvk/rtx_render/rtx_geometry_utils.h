@@ -74,6 +74,8 @@ namespace dxvk {
       RasterGeometry input;
       Rc<DxvkBuffer> target;
       bool forceNormals;
+      // The index buffer of newly built geometry, copied with the vertices. Null for an update.
+      Rc<DxvkBuffer> indexTarget;
     };
     std::vector<PendingVertexUpload> m_pendingVertexUploads;
 
@@ -240,7 +242,7 @@ namespace dxvk {
      * \brief Sets the geometry's vertex views as cacheVertexDataOnGPU does, and queues the GPU write.
      * The write is recorded by flushVertexDataUploads, which must run before anything reads the buffer on the GPU.
      */
-    void queueVertexDataUpload(const RasterGeometry& input, RaytraceGeometry& output, bool forceNormals);
+    void queueVertexDataUpload(const RasterGeometry& input, RaytraceGeometry& output, bool forceNormals, bool withIndices = false);
     void flushVertexDataUploads(const Rc<DxvkContext>& ctx);
 
     // Calculate the maximum UV tile size (i.e. minimum UV density) of a draw call.

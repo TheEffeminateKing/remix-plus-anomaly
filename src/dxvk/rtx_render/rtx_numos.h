@@ -60,6 +60,10 @@ namespace dxvk {
       "(rtx.numos.cloudMotionVectors). The motion vectors blend from the surface's to the clouds' over 0.15 either "
       "side of it, and the depth switches at the value itself.",
       args.minValue = 0.0f, args.maxValue = 1.0f);
+    RTX_OPTION("rtx.numos", bool, hazeSkyScreen, true,
+      "V3 haze: lights the fog past the froxel range once per froxel column for the sky and the clouds, and blends that "
+      "colour over the pixels. The fog's density stays exact per pixel. Without it every sky pixel lights the fog "
+      "itself, which costs several times as much and looks the same.");
     RTX_OPTION("rtx.numos", bool, gameFogInHaze, false,
       "V3 haze: adds the game's own fog (the fixed-function fog it draws) to the haze. The haze's fog becomes the "
       "denser of the configured fog and the game's, and takes the game's fog colour as the game's fog gets the "

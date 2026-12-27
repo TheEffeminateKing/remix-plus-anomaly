@@ -1189,7 +1189,7 @@ namespace dxvk {
     m_appReleasedQueue.push_back({ image, m_device->getCurrentFrameId() });
   }
 
-  void RtxTextureManager::releaseAppTextures(DxvkContext* ctx) {
+  void RtxTextureManager::releaseAppTextures(DxvkContext* ctx, uint32_t delayFrames) {
     ScopedCpuProfileZone();
     {
       std::lock_guard lock { m_appReleasedMutex };
@@ -1208,9 +1208,9 @@ namespace dxvk {
     std::unordered_map<const DxvkImage*, bool> due;  // The value is true while a live instance uses an entry of the image.
     bool newlyDue = false;
     for (const AppRelease& release : m_appReleasedPending) {
-      if (frame - release.frame >= kAppReleaseDelayFrames) {
+      if (frame - release.frame >= delayFrames) {
         due.emplace(release.image.ptr(), false);
-        newlyDue |= release.frame + kAppReleaseDelayFrames > m_lastAppReleaseScanFrame;
+        newlyDue |= delayFrames == 0 || release.frame + delayFrames > m_lastAppReleaseScanFrame;
       }
     }
     // The scan reads the whole cache, so images whose entries were still in use wait for the retry interval.
@@ -1263,6 +1263,22 @@ namespace dxvk {
       std::remove_if(m_appReleasedPending.begin(), m_appReleasedPending.end(),
                      [&](const AppRelease& release) { return released.count(release.image.ptr()) != 0; }),
       m_appReleasedPending.end());
+  }
+
+  VkDeviceSize RtxTextureManager::pendingAppReleaseBytes() {
+    std::unordered_set<const DxvkImage*> counted;
+    VkDeviceSize bytes = 0;
+    const auto add = [&](const std::vector<AppRelease>& releases) {
+      for (const AppRelease& release : releases) {
+        if (counted.insert(release.image.ptr()).second) {
+          bytes += release.image->memSize();
+        }
+      }
+    };
+    add(m_appReleasedPending);
+    std::lock_guard lock { m_appReleasedMutex };
+    add(m_appReleasedQueue);
+    return bytes;
   }
 
   void RtxTextureManager::countPendingAppReleases(std::unordered_map<const DxvkImage*, uint32_t>& counts) const {

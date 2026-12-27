@@ -61,6 +61,10 @@ namespace dxvk {
   // after the new value is in place. Caches derived from option values (rtx.textureCategoryCache)
   // compare it to know when to rebuild.
   inline std::atomic<uint64_t> g_rtxOptionResolveGeneration { 0 };
+  // The same, but not for the sky and weather options (rtx.atmosphere.*, rtx.weather.*), which a game or a mod can
+  // change many times per second. Nothing the draw calls are identified or categorized by reads those, so the caches of
+  // the draw path compare this one: with the counter above, every weather step made them identify every draw again.
+  inline std::atomic<uint64_t> g_rtxOptionDrawGeneration { 0 };
   // rtx.profile.detailedLogging ([PerfD3D9] optionMutexLocks): count global option mutex
   // acquisitions made by option reads. Synced once per frame by RtxPerfLog::syncGlobals.
   inline std::atomic<bool> g_rtxOptionCountLocks { false };
@@ -671,7 +675,8 @@ namespace dxvk {
       }
     }
 
-    const T& getValue() const {
+    // Inlined: the D3D9 front end reads dozens of options for every draw.
+    __forceinline const T& getValue() const {
       if constexpr (std::is_arithmetic_v<T> || std::is_enum_v<T>) {
         if (g_rtxOptionLockFreeScalarReads.load(std::memory_order_relaxed)) {
           assert(RtxOptionImpl::isInitialized() && "Trying to access an RtxOption before the config files have been loaded.");
@@ -684,6 +689,10 @@ namespace dxvk {
         tagInvalidationScope();
         return *getResolvedValuePtr<T>();
       }
+      return getValueLocked();
+    }
+
+    __declspec(noinline) const T& getValueLocked() const {
       countRtxOptionLock();
       std::lock_guard<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
       assert(RtxOptionImpl::isInitialized() && "Trying to access an RtxOption before the config files have been loaded.");

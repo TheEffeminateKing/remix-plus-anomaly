@@ -1383,7 +1383,7 @@ namespace dxvk {
     }
   }
 
-  void RtxGeometryUtils::queueVertexDataUpload(const RasterGeometry& input, RaytraceGeometry& output, bool forceNormals) {
+  void RtxGeometryUtils::queueVertexDataUpload(const RasterGeometry& input, RaytraceGeometry& output, bool forceNormals, bool withIndices) {
     if (input.isVertexDataInterleaved() && input.areFormatsGpuFriendly() && !forceNormals) {
       processGeometryBuffers(input, output);
     } else {
@@ -1392,7 +1392,10 @@ namespace dxvk {
       describeInterleavedLayout(input, forceNormals, layout);
       processGeometryBuffers(layout, output);
     }
-    m_pendingVertexUploads.push_back({ input, output.historyBuffer[0], forceNormals });
+    // Only a triangle list is copied as it is (cacheIndexDataOnGPU).
+    assert(!withIndices || input.isTopologyRaytraceReady());
+    m_pendingVertexUploads.push_back({ input, output.historyBuffer[0], forceNormals,
+                                       withIndices ? output.indexCacheBuffer : Rc<DxvkBuffer>() });
   }
 
   void RtxGeometryUtils::flushVertexDataUploads(const Rc<DxvkContext>& ctx) {
@@ -1403,6 +1406,10 @@ namespace dxvk {
     // The same writes cacheVertexDataOnGPU makes, recorded back to back, so they end at most one render pass.
     for (const PendingVertexUpload& upload : m_pendingVertexUploads) {
       const RasterGeometry& input = upload.input;
+      if (upload.indexTarget != nullptr) {
+        ctx->copyBuffer(upload.indexTarget, 0, input.indexBuffer.buffer(), input.indexBuffer.offset() + input.indexBuffer.offsetFromSlice(),
+                        input.indexCount * input.indexBuffer.stride());
+      }
       if (input.isVertexDataInterleaved() && input.areFormatsGpuFriendly() && !upload.forceNormals) {
         const size_t vertexBufferSize = input.vertexCount * input.positionBuffer.stride();
         ctx->copyBuffer(upload.target, 0, input.positionBuffer.buffer(), input.positionBuffer.offset(), vertexBufferSize);

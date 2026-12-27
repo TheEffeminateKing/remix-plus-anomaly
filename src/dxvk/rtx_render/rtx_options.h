@@ -476,6 +476,10 @@ namespace dxvk {
                  "Uses a view model's previous-position buffer only on frames where its geometry was updated. Fixes "
                  "wrong motion vectors on animated, skinned view models (first-person weapons and hands), which "
                  "otherwise compute motion from positions two updates old.");
+      RTX_OPTION("rtx.viewModel", bool, cameraRelative, true,
+                 "With rtx.viewModel.scale below 1, builds view models relative to the camera instead of in world coordinates. "
+                 "World coordinates round the positions of a scaled down view model, which makes its surfaces flicker through "
+                 "each other far from the world's origin.");
       RTX_OPTION("rtx.viewModel", float, maxZThreshold, 0.0f, "If a draw call's viewport has max depth less than or equal to this threshold, then assume that it's a view model.");
     } viewModel;
 
@@ -870,6 +874,13 @@ namespace dxvk {
                " release unused DXVK memory chunks, instead of waiting for frames that an API client (e.g. HdRemix)"
                " may never submit once its scene is empty. Only applies to editor-mode (API-driven) sessions."
                " Set to false to restore the purely frame-driven behavior.");
+    RTX_OPTION("rtx", bool, clearSceneOnLevelUnload, true,
+               "Clears the scene once when the game unloads a level, so that the old level's textures and geometry leave"
+               " video memory before the new level loads instead of after its first ray traced frames. A level unload is"
+               " a run of frames without ray tracing in which the game has released at least"
+               " rtx.levelUnloadMinReleasedMiB of textures that the scene still holds.");
+    RTX_OPTION("rtx", uint32_t, levelUnloadMinReleasedMiB, 256,
+               "The amount of released game textures, in MiB, that rtx.clearSceneOnLevelUnload takes for a level unload.");
 
     static uint32_t numFramesToKeepGeometryData() {
       return numFramesToKeepBLAS();

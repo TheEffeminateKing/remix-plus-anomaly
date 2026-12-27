@@ -186,6 +186,7 @@ namespace dxvk {
   }
 #endif
 
+  // Note: m_cameraRelative is not copied. It is set for each frame on view model instances only.
   // Ensure copyInstanceDataFrom copies all needed members when size changes, and update the object size check.
   // Note: The object has a different size on Debug builds. 
   //       Checking the non-Debug flavors is good enough for the sake of convenience of tracking just a single size.
@@ -193,7 +194,7 @@ namespace dxvk {
   namespace {
     template<int RtInstanceSize> struct CheckRtInstanceSize {
       // The second line of the build error should contain the new size of RtInstance in the template argument, i.e. `dxvk::CheckRtInstanceSize<newSize>`
-      static_assert(RtInstanceSize == 856,"RtInstance size has changed.  Fix the copy constructor above this message, then update the expected size.");
+      static_assert(RtInstanceSize == 928,"RtInstance size has changed.  Fix the copy constructor above this message, then update the expected size.");
     };
     CheckRtInstanceSize<sizeof(RtInstance)> _rtInstanceSizeTest;
   }
@@ -1075,6 +1076,7 @@ namespace dxvk {
         currentInstance.surface.associatedGeometryHash = drawCall.getHash(RtxOptions::geometryAssetHashRule());
         currentInstance.surface.isTextureFactorBlend = legacySurface.isTextureFactorBlend;
         currentInstance.surface.isVertexColorBakedLighting = legacySurface.isVertexColorBakedLighting;
+        currentInstance.surface.isBlendedCutout = drawCall.getMaterialData().isBlendedCutout;
         currentInstance.surface.isMotionBlurMaskOut = currentInstance.testCategoryFlags(InstanceCategories::IgnoreMotionBlur);
 
         // Note: Skip the spritesheet adjustment logic in the surface interaction when using Ray Portal materials as this logic
@@ -1104,7 +1106,8 @@ namespace dxvk {
             tmpMaterialData.getOpaqueMaterialData().setEnableEmission(true);
             tmpMaterialData.getOpaqueMaterialData().setEmissiveIntensity(2.0f);
             tmpMaterialData.getOpaqueMaterialData().setEmissiveColorTexture(tmpMaterialData.getOpaqueMaterialData().getAlbedoOpacityTexture());
-          } else if (currentInstance.surface.alphaState.emissiveBlend && RtxOptions::enableEmissiveBlendEmissiveOverride() && useLegacyAlphaState) {
+          } else if (currentInstance.surface.alphaState.emissiveBlend && RtxOptions::enableEmissiveBlendEmissiveOverride() && useLegacyAlphaState &&
+                     !materialData->getOpaqueMaterialData().isEmissionAuthored(kAuthoredEnableEmission)) {
             // Here we need to do deep copy and patch the material
             tmpMaterialData = *materialData;
             tmpMaterialData.markInstancePatched();
@@ -1118,8 +1121,13 @@ namespace dxvk {
               overrideIntensity *= tmpMaterialData.getOpaqueMaterialData().getEmissiveIntensity();
             }
             tmpMaterialData.getOpaqueMaterialData().setEnableEmission(true);
-            tmpMaterialData.getOpaqueMaterialData().setEmissiveIntensity(overrideIntensity);
-            tmpMaterialData.getOpaqueMaterialData().setEmissiveColorTexture(tmpMaterialData.getOpaqueMaterialData().getAlbedoOpacityTexture());
+            // What a USD replacement authors stays. One that authors whether to emit at all does not get here.
+            if (!materialData->getOpaqueMaterialData().isEmissionAuthored(kAuthoredEmissiveIntensity)) {
+              tmpMaterialData.getOpaqueMaterialData().setEmissiveIntensity(overrideIntensity);
+            }
+            if (!materialData->getOpaqueMaterialData().isEmissionAuthored(kAuthoredEmissiveTexture | kAuthoredEmissiveColor)) {
+              tmpMaterialData.getOpaqueMaterialData().setEmissiveColorTexture(tmpMaterialData.getOpaqueMaterialData().getAlbedoOpacityTexture());
+            }
           }
 
           currentInstance.m_isSubsurface = materialData->getOpaqueMaterialData().getSubsurfaceDiffusionProfile();
@@ -1505,7 +1513,8 @@ namespace dxvk {
   RtInstance* InstanceManager::createViewModelInstance(Rc<DxvkContext> ctx,
                                                        const RtInstance& reference,
                                                        const Matrix4d& perspectiveCorrection,
-                                                       const Matrix4d& prevPerspectiveCorrection) {
+                                                       const Matrix4d& prevPerspectiveCorrection,
+                                                       const Vector3& cameraPosition) {
 
     const uint32_t frameId = m_device->getCurrentFrameId();
 
@@ -1551,6 +1560,18 @@ namespace dxvk {
       // If matrices are not convoluted, don't modify the vertex data: just set the transforms directly
       if (isOrdinary(corrected) && isOrdinary(prevCorrected)) {
         viewModelInstance->teleport(corrected, prevCorrected);
+
+        if (RtxOptions::ViewModel::cameraRelative() && RtxOptions::ViewModel::scale() < 1.0f) {
+          Matrix4d relative = corrected;
+          for (uint32_t axis = 0; axis < 3; ++axis) {
+            relative[3][axis] -= double(cameraPosition[axis]);
+          }
+          const Matrix4 transform = transpose(Matrix4(relative));
+          RtInstance::CameraRelativePlacement& placement = viewModelInstance->m_cameraRelative;
+          memcpy(&placement.transform, &transform, sizeof(placement.transform));
+          placement.origin = cameraPosition;
+          placement.frame = frameId;
+        }
       } else {
         ONCE(Logger::info("[RTX-Compatibility-Info] Unexpected values in the perspective-corrected transform of a view model. Fallback to geometry modification"));
         // Only need to run this on BVH op (maybe this could be moved to geometry processing?)
@@ -1668,7 +1689,7 @@ namespace dxvk {
       candidateInstance->setCustomIndexBit(CUSTOM_INDEX_IS_VIEW_MODEL, true);
 
       activeViewModelReferences.insert(candidateInstance);
-      viewModelInstances.push_back(createViewModelInstance(ctx, *candidateInstance, perspectiveCorrection, prevPerspectiveCorrection));
+      viewModelInstances.push_back(createViewModelInstance(ctx, *candidateInstance, perspectiveCorrection, prevPerspectiveCorrection, camera.getPosition()));
     }
 
     // Mark persistent view model instances whose references have disappeared for GC.

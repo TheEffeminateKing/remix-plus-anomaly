@@ -335,6 +335,11 @@ namespace dxvk {
     return false;
   }
 
+  bool DxsoOutputConstants::isConstantFree(DxsoUsage usage, uint32_t usageIndex) const {
+    DxsoConstantMask mask = {};
+    return valid && addOutput(usage, usageIndex, mask) && mask == DxsoConstantMask {};
+  }
+
   DxsoOutputConstants analyzeOutputConstants(const DxsoProgramInfo& info, DxsoCodeIter iter) {
     if (info.type() != DxsoProgramType::VertexShader || info.majorVersion() < 2 || info.majorVersion() > 3) {
       return {};

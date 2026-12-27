@@ -42,8 +42,9 @@ namespace dxvk {
   // CoatWeightTexture, CoatWeightTextureChannel, CoatRoughnessRampMin and CoatRoughnessRampMax, the same (an empty
   // texture adds nothing to the hash). 1056: the OpenPBR fuzz inputs FuzzWeight, FuzzColor and FuzzRoughness, the same.
   // 1064: the OpenPBR thin-film IOR ThinFilmIor, the same.
-  [[maybe_unused]] CheckMaterialKeyFields<sizeof(OpaqueMaterialData), 1064> kOpaqueKeyFields;
-  [[maybe_unused]] CheckMaterialKeyFields<sizeof(TranslucentMaterialData), 248> kTranslucentKeyFields;
-  [[maybe_unused]] CheckMaterialKeyFields<sizeof(RayPortalMaterialData), 152> kPortalKeyFields;
+  // 1072: OpaqueMaterialLayers::detailTextureScale, which is never hashed here.
+  [[maybe_unused]] CheckMaterialKeyFields<sizeof(OpaqueMaterialData), 1080> kOpaqueKeyFields;
+  [[maybe_unused]] CheckMaterialKeyFields<sizeof(TranslucentMaterialData), 256> kTranslucentKeyFields;
+  [[maybe_unused]] CheckMaterialKeyFields<sizeof(RayPortalMaterialData), 160> kPortalKeyFields;
 
 } // namespace dxvk

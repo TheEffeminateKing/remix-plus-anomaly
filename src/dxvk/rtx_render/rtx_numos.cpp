@@ -743,6 +743,7 @@ namespace dxvk {
     ctx.bindResourceBuffer(BINDING_NIGHT_SKY_MILKY_WAY, buffer(o ? o->nightSkyMilkyWay : 0));
     ctx.bindResourceView(BINDING_NIGHT_SKY_STARLIGHT_LOW, view(o ? o->nightSkyStarlightLow : 0), nullptr);
     ctx.bindResourceView(BINDING_NIGHT_SKY_MOON, view(o ? o->nightSkyMoon : 0), nullptr);
+    ctx.bindResourceView(BINDING_ATMOSPHERE_HAZE_SKY_TABLE, view(o ? o->hazeSkyTable : 0), nullptr);
   }
 
   void RtxNumos::bindCompositeResources(RtxContext& ctx, uint32_t& skyProviderActive, float& skyWorldUnitsPerKm,
@@ -785,6 +786,7 @@ namespace dxvk {
     ctx.bindResourceView(COMPOSITE_SKY_HAZE_SHAPING_ATLAS_INPUT, view(o ? o->hazeShapingAtlas : 0), nullptr);
     ctx.bindResourceSampler(COMPOSITE_SKY_HAZE_SHAPING_SAMPLER, sampler(o ? o->hazeShapingSampler : 0));
     ctx.bindResourceView(COMPOSITE_SKY_HAZE_FAR_SUN_INPUT, view(o ? o->hazeFarSun : 0), nullptr);
+    ctx.bindResourceView(COMPOSITE_SKY_HAZE_SKY_SCREEN_INPUT, view(o && hazeSkyScreen() ? o->hazeSkyScreen : 0), nullptr);
     ctx.bindResourceBuffer(COMPOSITE_SKY_AP_LIGHTS_INPUT, buffer(o ? o->apLights : 0));
     ctx.bindResourceBuffer(COMPOSITE_SKY_AP_LIGHT_CLUSTERS_INPUT, buffer(o ? o->apLightClusters : 0));
     ctx.bindResourceSampler(COMPOSITE_SKY_AP_SAMPLER, sampler(o ? o->linearClampSampler : 0));

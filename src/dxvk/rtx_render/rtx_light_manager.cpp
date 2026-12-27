@@ -907,7 +907,14 @@ namespace dxvk {
     fork_hooks::updateLightStaticSleep(light, newLight, m_device, externalId);
   }
 
-  void LightManager::addExternalLight(remixapi_LightHandle handle, const RtLight& rtlight) {
+  void LightManager::addExternalLight(remixapi_LightHandle handle, const RtLight& steady, const std::optional<Vector3>& modulation) {
+    RtLight rtlight = steady;
+    if (modulation.has_value()) {
+      rtlight.scaleRadiance(*modulation);
+      m_externalLightModulations.insert_or_assign(handle, ExternalLightModulation { steady, *modulation });
+    } else if (!m_externalLightModulations.empty()) {
+      m_externalLightModulations.erase(handle);
+    }
     auto found = m_externalLights.find(handle);
     if (found != m_externalLights.end()) {
       // The host's update is the light's state, so there is no static-light sleep.
@@ -958,6 +965,7 @@ namespace dxvk {
   void LightManager::forgetExternalLight(remixapi_LightHandle handle) {
     m_externalLightReplacements.erase(handle);
     m_externalLightKeys.erase(handle);
+    m_externalLightModulations.erase(handle);
     m_changedExternalLights.erase(handle);
   }
 
@@ -1020,6 +1028,8 @@ namespace dxvk {
     ExternalLightReplacement& entry = m_externalLightReplacements[handle];
     entry.bucket = bucket;
     const Matrix4 transform = LightUtils::getLightTransform(source);
+    const auto modulated = m_externalLightModulations.find(handle);
+    const bool isModulated = modulated != m_externalLightModulations.end();
     size_t slot = 0;
     for (const AssetReplacement& replacement : bucket->replacements) {
       if (replacement.type != AssetReplacement::eLight || !replacement.lightData.has_value()) {
@@ -1027,10 +1037,14 @@ namespace dxvk {
       }
       LightData replacementLight = replacement.lightData.value();
       // Merged before the transform, since a replacement can take its type, position and shape from the API light.
-      replacementLight.merge(source);
+      // What it leaves out comes from the steady light, and the modulation then applies to edited and other values alike.
+      replacementLight.merge(isModulated ? modulated->second.steady : source);
       RtLight light = replacementLight.toRtLight();
       if (replacementLight.relativeTransform()) {
         light.applyTransform(transform);
+      }
+      if (isModulated) {
+        light.scaleRadiance(modulated->second.scale);
       }
       light.isDynamic = source.isDynamic;
       light.ignoreViewModel = source.ignoreViewModel;

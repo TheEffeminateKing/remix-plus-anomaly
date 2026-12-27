@@ -1205,6 +1205,13 @@ namespace dxvk {
       if (&value == &m_resolvedValue) {
         // rtx.textureCategoryCache: derived caches rebuild on the next lookup.
         g_rtxOptionResolveGeneration.fetch_add(1, std::memory_order_release);
+        const std::string_view category { m_category };
+        const auto isIn = [&](std::string_view group) {
+          return category.substr(0, group.size()) == group && (category.size() == group.size() || category[group.size()] == '.');
+        };
+        if (!isIn("rtx.atmosphere") && !isIn("rtx.weather")) {
+          g_rtxOptionDrawGeneration.fetch_add(1, std::memory_order_release);
+        }
       }
     }
     return valueHasChanged;

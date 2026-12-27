@@ -1982,6 +1982,25 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   opaqueSurfaceMaterialLoadAlbedoOpacity(opaqueSurfaceMaterial, thinFilmEnabled, albedoOpacityLoaded, albedoOpacitySample,
     albedo, opacity, thinFilmThickness);
 
+  // A detail map over the albedo (rtx.worldSpaceCapture.detailSamplers): the spec/gloss metalness words hold its texture
+  // index and its texture coordinate scale. The product is taken in gamma space, as the game's pixel shader does.
+  if (albedoOpacityLoaded && opaqueSurfaceMaterial.specularMetalTint != 0 &&
+      (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_METALLIC_FROM_SPECULAR) == 0)
+  {
+    const float detailScale = f16tof32(uint(opaqueSurfaceMaterial.specularMetalTint));
+    SurfaceInteraction detailInteraction = surfaceInteraction;
+    detailInteraction.textureCoordinates *= detailScale;
+    detailInteraction.textureGradientX *= detailScale;
+    detailInteraction.textureGradientY *= detailScale;
+    vec4 detailSample;
+    if (surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.specularMetalParams, opaqueSurfaceMaterial.samplerIndex, detailInteraction, detailSample, materialLodBias))
+    {
+      const vec3 detail = saturate(detailSample.rgb) * 2.0f;
+      const bool linearAlbedo = (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_ALBEDO_TEXTURE_IS_SRGB) != 0;
+      albedo = saturate(albedo * (linearAlbedo ? pow(detail, 2.2f) : detail));
+    }
+  }
+
 #if defined(RAY_TRACING_PRIMARY_RAY)
   if (cb.debugView == DEBUG_VIEW_RAW_ALBEDO) 
   {

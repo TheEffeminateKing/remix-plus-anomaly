@@ -154,6 +154,10 @@ exe = executable('test_decal_rank',  files('test_decal_rank.cpp'), win_subsystem
 test('test_decal_rank', exe, env: test_env)
 tests += exe
 
+exe = executable('test_fog_draws',  files('test_fog_draws.cpp'), win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
+test('test_fog_draws', exe, env: test_env)
+tests += exe
+
 exe = executable('test_numos_game_fog',  files('test_numos_game_fog.cpp'), win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
 test('test_numos_game_fog', exe, env: test_env)
 tests += exe
@@ -339,6 +343,16 @@ tests += exe
 exe = executable('test_light_data_merge', files('test_light_data_merge.cpp'),
   include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with: [ d3d9_dll, dxvk_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
 test('test_light_data_merge', exe, env: test_env)
+tests += exe
+
+exe = executable('test_material_emission_merge', files('test_material_emission_merge.cpp'),
+  include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with: [ d3d9_dll, dxvk_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
+test('test_material_emission_merge', exe, env: test_env)
+tests += exe
+
+exe = executable('test_frame_hash_map', files('test_frame_hash_map.cpp'),
+  include_directories : test_include_path, dependencies : test_unit_deps, win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
+test('test_frame_hash_map', exe, env: test_env)
 tests += exe
 
 exe = executable('test_light_gobo', files('test_light_gobo.cpp'),

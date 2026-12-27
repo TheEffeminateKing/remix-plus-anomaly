@@ -132,6 +132,13 @@ struct Surface
     set { data2.w = newValue ? packedFlagSet(data2.w, 1 << 26) : packedFlagUnset(data2.w, 1 << 26); }
   }
 
+  // An alpha-tested surface that is also blended and writes depth, such as leaves with soft edges.
+  property bool isBlendedCutout
+  {
+    get { return packedFlagGet(data2.w, 1u << 31); }
+    set { data2.w = newValue ? packedFlagSet(data2.w, 1u << 31) : packedFlagUnset(data2.w, 1u << 31); }
+  }
+
   property bool isTextureFactorBlend
   {
     get { return packedFlagGet(data2.w, 1 << 27); }

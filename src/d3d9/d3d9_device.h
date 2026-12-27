@@ -1206,6 +1206,11 @@ namespace dxvk {
     uint64_t GetRemixVsConstantsVersion() const { return m_remixVsConstantsVersion; }
     uint64_t GetRemixMaterialStateVersion() const { return m_remixMaterialStateVersion; }
 
+    // A hash of all render states but the fog's values, and of all texture stage states. It is kept up to date where they are
+    // set, since hashing their 2 KB for every draw is slow.
+    uint64_t GetRemixPassStateHash() const { return m_remixPassStateHash; }
+    uint64_t ComputeRemixPassStateHash() const;
+
     void UpdateBoolSpecConstantVertex(uint32_t value);
 
     void UpdateBoolSpecConstantPixel(uint32_t value);
@@ -1341,6 +1346,7 @@ namespace dxvk {
 
     uint64_t                        m_remixVsConstantsVersion = 1;
     uint64_t                        m_remixMaterialStateVersion = 1;
+    uint64_t                        m_remixPassStateHash = 0;
 
     uint32_t                        m_vsFloatConstsCount = 0;
     uint32_t                        m_vsIntConstsCount   = 0;

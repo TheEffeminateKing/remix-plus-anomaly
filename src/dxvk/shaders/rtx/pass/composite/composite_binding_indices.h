@@ -104,6 +104,8 @@
 #define COMPOSITE_SKY_HAZE_SHAPING_SAMPLER                         98
 // Haze v3: the sun's visibility of the air past the froxel range (FrameOutputs::hazeFarSun), per froxel column.
 #define COMPOSITE_SKY_HAZE_FAR_SUN_INPUT                           99
+// Haze v3: the fog's colour past the froxel range for the camera's sky rays (FrameOutputs::hazeSkyScreen).
+#define COMPOSITE_SKY_HAZE_SKY_SCREEN_INPUT                        100
 
 // Inputs/Outputs
 

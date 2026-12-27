@@ -45,6 +45,7 @@
 #include "rtx_sharc.h"
 #include "rtx_pt_performance.h"
 #include "rtx_fork_hooks.h"
+#include "rtx_fork_particle_volumes.h"
 #include "rtx_fork_light_bvh_pass.h"
 #include "rtx_fork_shadow_rays.h"
 #include "rtx_fork_d3d9_alpha.h"
@@ -102,6 +103,7 @@ namespace dxvk {
 
   bool g_allowSrgbConversionForOutput = true;
   bool g_forceKeepObjectPickingImage = false;
+
 
   void RtxContext::takeScreenshot(std::string imageName, Rc<DxvkImage> image) {
     // NOTE: Improve this, I'd like all textures from the same frame to have the same time code...  Currently sampling the time on each "dump op" results in different timecodes.
@@ -856,6 +858,7 @@ namespace dxvk {
 
         // Composition
         dispatchComposite(rtOutput);
+        ParticleVolumes::dispatch(this, rtOutput);
         recordGpuStageTiming("Composition");
 
         // Post composite Debug View that may overwrite Composite output
@@ -947,8 +950,6 @@ namespace dxvk {
         // Debug view
         dispatchDebugView(srcImage, rtOutput, captureScreenImage);
 
-        dispatchFrameInterpolation(srcImage);
-
         // Blit to the game target
         {
           ScopedGpuProfileZone(this, "Blit to Game");
@@ -959,12 +960,21 @@ namespace dxvk {
           blitImageHelper(this, srcImage, targetImage, VkFilter::VK_FILTER_NEAREST);
         }
 
+        if (const std::string name = ParticleVolumes::debugFrameName(); !name.empty()) {
+          takeScreenshot(name, srcImage);
+        }
+
+        // After the blit: the image without a HUD has to be what the game draws its HUD over, pixel for pixel. The
+        // Remix output can be a row smaller than the game target, and then the blit above scales it.
+        dispatchFrameInterpolation(targetImage);
+
         // Log stats when an image is taken
         if (captureScreenImage) {
           getSceneManager().logStatistics();
         }
 
         raytracedThisFrame = true;
+        m_frameLastRaytraced = m_device->getCurrentFrameId();
       }
 
       endGpuStageTiming();
@@ -1010,6 +1020,7 @@ namespace dxvk {
     RtxOptionManager::applyPendingValues(m_device.ptr(), /* forceOnChange */ false);
     // Clears before the next frame, so that it does not render the old scene with the new options.
     getSceneManager().clearIfRequested(this);
+    getSceneManager().clearOnLevelUnload(this, raytracedThisFrame);
     // The initializer's clear has no context, so release the bindings to its resources here.
     getSceneManager().releaseClearedBindings(*this);
 
@@ -1943,12 +1954,14 @@ namespace dxvk {
       const bool nvidiaGpu = m_device->adapter()->deviceProperties().vendorID == static_cast<uint32_t>(DxvkGpuVendor::Nvidia);
       const float alphaOpaqueDistance = PtPerformance::resolvedIndirectAlphaOpaqueDistance(nvidiaGpu);
       secondaryRayFlags |= alphaOpaqueDistance >= 0.0f ? SECONDARY_RAY_FLAG_ALPHA_AS_OPAQUE : 0u;
+      secondaryRayFlags |= PtPerformance::indirectSkyHazeTable() ? SECONDARY_RAY_FLAG_SKY_HAZE_TABLE : 0u;
       secondaryRayFlags |= PtPerformance::indirectSimpleShading() ? SECONDARY_RAY_FLAG_SIMPLE_SHADING : 0u;
       secondaryRayMaxDistance = PtPerformance::indirectRayMaxDistance();
       secondaryAlphaOpaqueDistance = std::max(alphaOpaqueDistance, 0.0f) * RtxOptions::getMeterToWorldUnitScale();
     }
     constants.secondaryRayFlags = secondaryRayFlags;
     constants.secondaryAlphaOpaqueDistance = secondaryAlphaOpaqueDistance;
+    constants.secondaryAlphaCoverage = std::clamp(PtPerformance::indirectAlphaCoverage(), 0.0f, 1.0f);
     constants.secondaryRayMaxDistance = secondaryRayMaxDistance > 0.0f
       ? secondaryRayMaxDistance * RtxOptions::getMeterToWorldUnitScale()
       : std::numeric_limits<float>::max();

@@ -1086,6 +1086,17 @@ extern "C" {
     remixapi_Bool       useAlpha;
   } remixapi_LightInfoGoboEXT;
 
+  // Chain on the remixapi_LightInfo given to CreateLight when a light flickers or fades. The LightInfo then describes the
+  // steady light, which captures save and which a USD replacement edits, and scale is what the light does right now: it
+  // multiplies the radiance of the light, or of the lights that replace it. So an edited light keeps its flicker.
+  // Local extension, outside the numbers of Remix Plus.
+  #define REMIXAPI_STRUCT_TYPE_LIGHT_INFO_MODULATION_EXT ((remixapi_StructType) 0x4E56F001)
+  typedef struct remixapi_LightInfoModulationEXT {
+    remixapi_StructType sType;
+    void*               pNext;
+    remixapi_Float3D    scale;
+  } remixapi_LightInfoModulationEXT;
+
   typedef struct remixapi_LightInfoRectEXT {
     remixapi_StructType            sType;
     void*                          pNext;

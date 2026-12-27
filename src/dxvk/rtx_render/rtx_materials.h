@@ -280,6 +280,7 @@ struct RtSurface {
     flags1 |= isMotionBlurMaskOut ?           (1 << 28) : 0;
     flags1 |= skipSurfaceInteractionSpritesheetAdjustment ? (1 << 29) : 0;
     flags1 |= isPreservePath ?                (1u << 30) : 0;
+    flags1 |= isBlendedCutout ?               (1u << 31) : 0;
 
     writeGPUHelper(data, offset, flags1);
 
@@ -468,6 +469,8 @@ struct RtSurface {
   bool spriteSheetEmissiveOnly = false;
   // Set on view-model instances, which the view-model perspective correction shrinks around the camera.
   bool isViewModel = false;
+  // See LegacyMaterialData::isBlendedCutout.
+  bool isBlendedCutout = false;
   // Reads the textures through random hexagonal cells (rtx.hexTiling). Set on eligible instances of the Hex Tiling category.
   bool isHexTiled = false;
 
@@ -2716,6 +2719,9 @@ struct LegacyMaterialData {
   FixedFunctionMaterial fixedFunctionMaterial;
   bool isTextureFactorBlend = false;
   bool isVertexColorBakedLighting = true;
+  // An alpha-tested draw that is also alpha-blended and writes depth, such as leaves with soft edges. Rays that treat
+  // alpha-tested surfaces as solid (rtx.ptPerformance.indirectAlpha*) treat it the same way.
+  bool isBlendedCutout = false;
   // Optional normal and roughness maps a frontend read from the game's own shaders. The roughness encoding is a
   // HostTextureEncoding, such as a gloss map read as smoothness.
   TextureRef normalTexture;
@@ -2724,12 +2730,22 @@ struct LegacyMaterialData {
   // With a SmoothnessInGreen roughness map whose red channel is a specular level, how strongly bright specular
   // levels make the surface metallic, from 0 to 1. 0 leaves the surface dielectric.
   float specularMetalStrength = 0.f;
+  // Above 0, the second color texture is a detail map: the albedo is albedo * detail * 2, with the detail map read at
+  // the texture coordinates times this scale.
+  float detailTextureScale = 0.f;
   // An optional self-illumination map, whose color times emissiveIntensity is the surface's emitted radiance.
   TextureRef emissiveTexture;
   float emissiveIntensity = 0.f;
 
   Vector3 shaderEmissionColor = Vector3(1.f);
   bool hasShaderEmission = false;
+  // The draw shows a screen's picture as emitted light only: the surface under it is black.
+  bool isDisplay = false;
+
+  // Whether the game's draw gives off light of its own.
+  bool emitsLight() const {
+    return (emissiveTexture.isValid() || hasShaderEmission) && emissiveIntensity > 0.f;
+  }
 
   void setHashOverride(XXH64_hash_t hash) {
     m_cachedHash = hash;
@@ -3029,6 +3045,19 @@ public:
       if constexpr (std::is_same_v<T, OpaqueMaterialData>) {
         OpaqueMaterialData tmp;
         tmp.getAlbedoOpacityTexture() = input.getColorTexture();
+        // A replacement that says nothing about emission keeps the glow of the game's material. One that turns emission
+        // on or off decides alone. merge() leaves every input the replacement authors as it is.
+        if (input.emitsLight() && !mat.isEmissionAuthored(kAuthoredEnableEmission)) {
+          tmp.getEnableEmission() = true;
+          tmp.getEmissiveIntensity() = input.emissiveIntensity;
+          if (input.hasShaderEmission) {
+            tmp.getEmissiveColorConstant() = input.shaderEmissionColor;
+          }
+          // The texture would hide a color that the replacement authors.
+          if (!mat.isEmissionAuthored(kAuthoredEmissiveColor)) {
+            tmp.getEmissiveColorTexture() = input.emissiveTexture;
+          }
+        }
         if (auto s = input.getSampler().ptr()) {
           tmp.getFilterMode() = lss::Mdl::Filter::vkToMdl(s->info().magFilter);
           tmp.getWrapModeU() = lss::Mdl::WrapMode::vkToMdl(s->info().addressModeU);

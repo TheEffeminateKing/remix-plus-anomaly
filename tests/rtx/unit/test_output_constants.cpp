@@ -125,6 +125,19 @@ namespace {
     require(output(outputs, DxsoUsage::Position, 0) == registers({ 0 }), "oPos lost its constant.");
     require(output(outputs, DxsoUsage::Texcoord, 0) == registers({ 1 }), "oT0 lost its constant.");
     require(output(outputs, DxsoUsage::Color, 0) == registers({}), "A literal constant from def was counted.");
+    require(outputs.isConstantFree(DxsoUsage::Color, 0), "A color made of literals was not constant-free.");
+    require(!outputs.isConstantFree(DxsoUsage::Texcoord, 0), "An output that reads a constant was constant-free.");
+    require(!outputs.isConstantFree(DxsoUsage::Color, 1), "An unwritten output was constant-free.");
+    require(!DxsoOutputConstants {}.isConstantFree(DxsoUsage::Color, 0), "A shader without an analysis was constant-free.");
+  }
+
+  void testParticleColor() {
+    // The colors of a particle shader, mul oD0, v1, c4 with c4 a literal, and of a lit one, where c4 is a game constant.
+    const std::vector<uint32_t> literal = { 0x05000051, 0xa00f0004, 0x3f400000, 0x3f400000, 0x3f400000, 0x3f400000 };
+    std::vector<uint32_t> code = { 0x02000001, 0xc00f0000, 0xa0e40000, 0x03000005, 0xd00f0000, 0x90e40001, 0xa0e40004, 0x0000ffff };
+    require(!analyze(code, 2).isConstantFree(DxsoUsage::Color, 0), "A color scaled by a game constant was constant-free.");
+    code.insert(code.begin(), literal.begin(), literal.end());
+    require(analyze(code, 2).isConstantFree(DxsoUsage::Color, 0), "A mesh color scaled by a literal was not constant-free.");
   }
 }
 
@@ -136,6 +149,7 @@ int main() {
     testRelativeReadsTakeTheRest();
     testCallsAreNotAnalysed();
     testShaderModel2();
+    testParticleColor();
   } catch (const std::exception& e) {
     std::cerr << "test_output_constants failed: " << e.what() << std::endl;
     return 1;

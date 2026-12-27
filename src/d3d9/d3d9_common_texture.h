@@ -411,6 +411,8 @@ namespace dxvk {
     void SetupForRtx();
     void SetupForRtxFrom(const D3D9CommonTexture* source);
     void ClearHash();
+    // The lowest alpha of any texel (0 to 255), or 0 when it is not known. Written when the texture is first uploaded.
+    uint8_t GetLowestAlpha() const { return m_lowestAlpha; }
     
     void AddDirtyBox(CONST D3DBOX* pDirtyBox, uint32_t layer) {
       if (pDirtyBox) {
@@ -498,6 +500,7 @@ namespace dxvk {
       uint64_t>                   m_seqs = { };
 
     D3D9_VK_FORMAT_MAPPING        m_mapping;
+    uint8_t                       m_lowestAlpha = 0;
 
     bool                          m_shadow; //< Depth Compare-ness
     bool                          m_supportsFetch4;

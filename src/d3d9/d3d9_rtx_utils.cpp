@@ -239,6 +239,7 @@ namespace dxvk {
 
     // Allow the users to configure vertex color as baked lighting for legacy draw calls.
     materialData.isVertexColorBakedLighting = RtxOptions::vertexColorIsBakedLighting();
+    materialData.isBlendedCutout = false;
   }
 
 

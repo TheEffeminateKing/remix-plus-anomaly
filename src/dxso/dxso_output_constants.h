@@ -26,6 +26,9 @@ namespace dxvk {
     // Adds the registers that reach the output with this semantic to mask.
     // Returns false when the shader writes no such output.
     bool addOutput(DxsoUsage usage, uint32_t usageIndex, DxsoConstantMask& mask) const;
+
+    // True when the shader was analysed and writes this output from its vertex inputs and literals alone.
+    bool isConstantFree(DxsoUsage usage, uint32_t usageIndex) const;
   };
 
   DxsoOutputConstants analyzeOutputConstants(const DxsoProgramInfo& info, DxsoCodeIter iter);

@@ -155,6 +155,10 @@ namespace dxvk {
     if (stats.presents == 0) {
       return { State::Starting, "starting.", "Nothing has been presented through the swap chain proxy yet." };
     }
+    if (stats.atRefreshRate) {
+      return { State::Paused, "paused - real frames already reach the display's refresh rate.",
+        "Generated frames could not be shown (rtx.fsrfg.skipAtRefreshRate)." };
+    }
     if (!stats.generating) {
       return { State::Paused, "paused - rendering every frame.",
         "Recent presents had no ray-traced frame to interpolate, as in a menu or a loading screen." };

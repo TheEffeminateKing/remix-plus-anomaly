@@ -127,6 +127,10 @@ namespace dxvk {
     bool skinningViewThisFrame = false;  // set up this frame, not the last
     Matrix4 skinningWorldToView;
 
+    // The bones are those of a vertex shader (rtx.worldSpaceCapture.blendXRayBones). They stay in the object's space, and
+    // the draw's world matrix places it, so no camera is needed to decompose them.
+    bool shaderSkinned = false;
+
     // Uses a programmable vertex shader
     bool usesVertexShader = false;
 
@@ -170,6 +174,8 @@ namespace dxvk {
     // worldSpaceCaptureSkipped: the D3D9 side found the draw's capture inputs equal to the last frame's and skipped the
     // capture and its replay, so the draw has no captured vertices and only an unchanged update can use it.
     bool worldSpaceCaptureSkipped = false;
+    // Names the draw's record of capture inputs on the D3D9 side (D3D9Frontend::takeSkippedCaptureMismatches). 0 = none.
+    uint64_t worldSpaceCaptureSlot = 0;
     // Where the vertex shader draws a world-space captured draw. Its vertices are in world space, so its world matrix
     // and its input positions do not show the place. vertexPlacement: the mesh's world matrix, or the identity when the
     // place is not one matrix. placedMesh: the key of the mesh range, or 0 when the place is not known. placedList: a hash of

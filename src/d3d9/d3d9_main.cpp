@@ -35,6 +35,17 @@ namespace dxvk {
 // NV-DXVK end
     if (!ppDirect3D9Ex)
       return D3DERR_INVALIDCALL;
+
+    // Some games (X-Ray engine) free this module when they release the device or after a capability check. Remix still
+    // has running threads then, so the module stays loaded until the process ends.
+    static const bool s_pinned = [] {
+      HMODULE module = nullptr;
+      return ::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                  reinterpret_cast<LPCWSTR>(&CreateD3D9), &module) != FALSE;
+    }();
+    if (!s_pinned) {
+      Logger::warn("Could not keep d3d9.dll loaded for the lifetime of the process.");
+    }
       
 
 

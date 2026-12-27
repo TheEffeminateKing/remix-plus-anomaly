@@ -4016,10 +4016,39 @@ void DxsoCompiler::emitControlFlowGenericLoop(
           const uint32_t rgbAndOriginalAlpha[4] = { 0,1,2,7 };
           const uint32_t materialColor = m_module.opVectorShuffle(vec4TypeId,raw,c4,4,rgbAndOriginalAlpha);
           const uint32_t enabled = LoadConstant(uintType, (uint32_t) D3D9RtxVertexCaptureMembers::UnlitVertexColor);
-          const uint32_t condition = m_module.opINotEqual(m_module.defBoolType(), enabled, m_module.constu32(0));
+          const uint32_t condition = m_module.opIEqual(m_module.defBoolType(), enabled, m_module.constu32(uint32_t(CapturedColorMode::Unlit)));
           const uint32_t flags[4] = { condition,condition,condition,condition };
           const uint32_t condition4 = m_module.opCompositeConstruct(m_module.defVectorType(m_module.defBoolType(),4),4,flags);
           c4 = m_module.opSelect(vec4TypeId, condition4, materialColor, c4);
+        }
+
+        // rtx.worldSpaceCapture.unlitVertexColorTint: the hue, which is the color divided by its largest component, less so
+        // when nearly black. In a draw added to the scene the largest component is the light's strength. The conversion of
+        // the texture to linear already darkens it, so the light is scaled by the square root only. The alpha is 1.
+        {
+          uint32_t channels[3] = {
+            m_module.opCompositeExtract(floatTypeId, c4, 1, &lit0),
+            m_module.opCompositeExtract(floatTypeId, c4, 1, &lit1),
+            m_module.opCompositeExtract(floatTypeId, c4, 1, &lit2),
+          };
+          const uint32_t largest = m_module.opFMax(floatTypeId, channels[0], m_module.opFMax(floatTypeId, channels[1], channels[2]));
+          const uint32_t mode = LoadConstant(uintType, (uint32_t) D3D9RtxVertexCaptureMembers::UnlitVertexColor);
+          const uint32_t boolType = m_module.defBoolType();
+          const uint32_t isAdded = m_module.opIEqual(boolType, mode, m_module.constu32(uint32_t(CapturedColorMode::AddedLight)));
+          const uint32_t strength = m_module.opFMin(floatTypeId, m_module.constf32(1.0f),
+            m_module.opPow(floatTypeId, m_module.opFMax(floatTypeId, largest, m_module.constf32(1e-4f)), m_module.constf32(0.5f / 2.2f)));
+          const uint32_t scale = m_module.opFDiv(floatTypeId,
+            m_module.opSelect(floatTypeId, isAdded, strength, m_module.constf32(1.0f)),
+            m_module.opFMax(floatTypeId, largest, m_module.constf32(0.05f)));
+          for (uint32_t& channel : channels) {
+            channel = m_module.opFMul(floatTypeId, channel, scale);
+          }
+          const uint32_t tintComps[4] = { channels[0], channels[1], channels[2], m_module.constf32(1.0f) };
+          const uint32_t tint = m_module.opCompositeConstruct(vec4TypeId, 4, tintComps);
+          const uint32_t isTint = m_module.opLogicalOr(boolType, isAdded,
+            m_module.opIEqual(boolType, mode, m_module.constu32(uint32_t(CapturedColorMode::Tint))));
+          const uint32_t isTints[4] = { isTint, isTint, isTint, isTint };
+          c4 = m_module.opSelect(vec4TypeId, m_module.opCompositeConstruct(m_module.defVectorType(m_module.defBoolType(), 4), 4, isTints), tint, c4);
         }
 
         auto clamp01 = [&](uint32_t f) {

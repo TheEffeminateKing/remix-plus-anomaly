@@ -115,6 +115,12 @@ struct Material {
   std::string matName;
   std::string albedoTexPath;
   bool        enableOpacity = false;
+  // The light the game's material gives off. Without it in the capture, a mod could not turn it off: the toolkit would
+  // show it as off already.
+  bool        enableEmission = false;
+  float       emissiveIntensity = 0.f;
+  std::string emissiveTexPath;
+  float       emissiveColor[3] = { 1.f, 1.f, 1.f };
   struct Sampler {
     VkSamplerAddressMode addrModeU;
     VkSamplerAddressMode addrModeV;

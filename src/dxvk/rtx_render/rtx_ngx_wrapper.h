@@ -340,6 +340,9 @@ namespace dxvk {
     */
     bool evaluateRayReconstruction(Rc<DxvkContext> renderContext, const NGXBuffers& buffers, const NGXSettings& settings) const;
 
+    // False after initialize() when NGX could not create the feature, as it does when video memory runs out.
+    bool isCreated() const { return m_featureRayReconstruction != nullptr; }
+
     void setWorldToViewMatrix(const Matrix4& worldToView) {
       m_worldToViewMatrix = worldToView;
     }

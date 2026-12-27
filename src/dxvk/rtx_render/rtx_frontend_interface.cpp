@@ -39,6 +39,7 @@
 #include "rtx_retained_scene.h"
 #include "rtx_scene_manager.h"
 #include "rtx_terrain_baker.h"
+#include "rtx_vram_budget.h"
 #include "translator/rtx_translator_lifetime.h"
 
 namespace dxvk {
@@ -398,6 +399,10 @@ namespace dxvk {
         return false;
       }
       return sceneManager.retainedScene().inheritHistory(&m_ctx, handle, from);
+    }
+
+    bool SceneInterface::videoMemoryShort() const {
+      return vram_budget::level() != 0;
     }
 
     HistoryStats SceneInterface::takeHistoryStats() {

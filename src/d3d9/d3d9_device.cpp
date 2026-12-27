@@ -2044,6 +2044,36 @@ namespace dxvk {
   }
 
 
+  // One state's part of the pass state hash. The parts are combined with XOR, so a change swaps one part for another.
+  static uint64_t remixStatePart(uint64_t slot, DWORD value) {
+    uint64_t x = (slot << 32 | value) + 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+  }
+
+  static uint64_t remixRenderStatePart(uint32_t state, DWORD value) {
+    // The fog's color, table mode, start, end and density are read again for every draw.
+    return state >= D3DRS_FOGCOLOR && state <= D3DRS_FOGDENSITY ? 0 : remixStatePart(state, value);
+  }
+
+  static uint64_t remixStageStatePart(uint32_t stage, uint32_t type, DWORD value) {
+    return remixStatePart(RenderStateCount + uint64_t(stage) * TextureStageStateCount + type, value);
+  }
+
+  uint64_t D3D9DeviceEx::ComputeRemixPassStateHash() const {
+    uint64_t hash = 0;
+    for (uint32_t state = 0; state < RenderStateCount; ++state) {
+      hash ^= remixRenderStatePart(state, m_state.renderStates[state]);
+    }
+    for (uint32_t stage = 0; stage < caps::TextureStageCount; ++stage) {
+      for (uint32_t type = 0; type < TextureStageStateCount; ++type) {
+        hash ^= remixStageStatePart(stage, type, m_state.textureStages[stage][type]);
+      }
+    }
+    return hash;
+  }
+
   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetRenderState(D3DRENDERSTATETYPE State, DWORD Value) {
     ScopedCpuProfileZone();
     D3D9DeviceLock lock = LockDevice();
@@ -2070,6 +2100,7 @@ namespace dxvk {
       const bool oldNVDB = states[D3DRS_ADAPTIVETESS_X] == uint32_t(D3D9Format::NVDB);
       const bool oldAlphaTest = IsAlphaTestEnabled();
 
+      m_remixPassStateHash ^= remixRenderStatePart(State, states[State]) ^ remixRenderStatePart(State, Value);
       states[State] = Value;
 
       // AMD's driver hack for ATOC and RESZ
@@ -4238,6 +4269,7 @@ namespace dxvk {
 
     if (likely(m_state.textureStages[Stage][Type] != Value)) {
       ++m_remixMaterialStateVersion;
+      m_remixPassStateHash ^= remixStageStatePart(Stage, Type, m_state.textureStages[Stage][Type]) ^ remixStageStatePart(Stage, Type, Value);
       m_state.textureStages[Stage][Type] = Value;
 
       switch (Type) {
@@ -8007,6 +8039,9 @@ namespace dxvk {
     m_rtx.SetDirty(D3D9RtxFlag::DirtyLights);
     m_rtx.SetDirty(D3D9RtxFlag::DirtyClipPlanes);
     // NV-DXVK end
+
+    // The states above are set without SetRenderState.
+    m_remixPassStateHash = ComputeRemixPassStateHash();
 
     return D3D_OK;
   }

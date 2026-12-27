@@ -11,6 +11,7 @@ frontend_translator_src = files([
   'translator/change_test.h',
   'translator/decal_rank.h',
   'translator/draw_key.h',
+  'translator/fog_draws.h',
   'translator/fog_order.h',
   'translator/frame_batch.h',
   'translator/instance_matcher.cpp',

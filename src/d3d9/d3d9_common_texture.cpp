@@ -741,6 +741,60 @@ namespace dxvk {
     }
   }
 
+  // The lowest alpha in the data of one mip level, or 0 for a format that is not read here.
+  static uint8_t findLowestAlpha(D3D9Format format, const uint8_t* pData, size_t size) {
+    // No alpha test lets less than this through, so the search ends there.
+    constexpr uint32_t kTransparent = 8;
+    uint32_t lowest = 255;
+    switch (format) {
+    case D3D9Format::X8R8G8B8:
+    case D3D9Format::R5G6B5:
+      return 255;
+    case D3D9Format::A8R8G8B8:
+      for (size_t i = 3; i < size && lowest >= kTransparent; i += 4) {
+        lowest = std::min<uint32_t>(lowest, pData[i]);
+      }
+      break;
+    case D3D9Format::DXT1:
+      for (size_t i = 0; i + 8 <= size; i += 8) {
+        uint16_t colors[2];
+        uint32_t codes;
+        memcpy(colors, pData + i, sizeof(colors));
+        memcpy(&codes, pData + i + 4, sizeof(codes));
+        // Code 3 of a block in this order is transparent.
+        if (colors[0] <= colors[1] && (codes & (codes >> 1) & 0x55555555u) != 0) {
+          return 0;
+        }
+      }
+      break;
+    case D3D9Format::DXT5:
+      for (size_t i = 0; i + 16 <= size && lowest >= kTransparent; i += 16) {
+        const uint32_t a0 = pData[i];
+        const uint32_t a1 = pData[i + 1];
+        uint64_t codes = 0;
+        memcpy(&codes, pData + i + 2, 6);
+        if (codes == 0) {
+          lowest = std::min(lowest, a0);
+          continue;
+        }
+        if (std::min(a0, a1) >= lowest && a0 > a1) {
+          continue;
+        }
+        for (uint32_t texel = 0; texel < 16; ++texel, codes >>= 3) {
+          const uint32_t code = uint32_t(codes & 7);
+          const uint32_t alpha = code == 0 ? a0 : code == 1 ? a1
+            : a0 > a1 ? ((8 - code) * a0 + (code - 1) * a1) / 7
+            : code == 6 ? 0 : code == 7 ? 255 : ((6 - code) * a0 + (code - 1) * a1) / 5;
+          lowest = std::min(lowest, alpha);
+        }
+      }
+      break;
+    default:
+      return 0;
+    }
+    return uint8_t(lowest);
+  }
+
   void D3D9CommonTexture::SetupForRtxFrom(const D3D9CommonTexture* source) {
     ScopedCpuProfileZone();
 
@@ -751,7 +805,8 @@ namespace dxvk {
       return;
 
     if (m_image->getHash() != kEmptyHash) {
-      // Already setup.
+      // Already setup. New data can have any alpha.
+      m_lowestAlpha = 0;
       return;
     }
 
@@ -776,6 +831,16 @@ namespace dxvk {
     }
     // save hash to dxvkImage
     m_image->setHash(imageHash);
+
+    m_lowestAlpha = 0;
+    if (!IsRenderTarget() && !(m_desc.Usage & (D3DUSAGE_DYNAMIC | D3DUSAGE_AUTOGENMIPMAP)) && source->m_desc.Format == m_desc.Format) {
+      m_lowestAlpha = 255;
+      for (uint32_t mip = 0; mip < m_desc.MipLevels && m_lowestAlpha != 0; ++mip) {
+        const auto& level = source->m_buffers[mip];
+        m_lowestAlpha = level.ptr() == nullptr ? 0
+          : std::min(m_lowestAlpha, findLowestAlpha(m_desc.Format, static_cast<const uint8_t*>(level->mapPtr(0)), level->info().size));
+      }
+    }
 
     // Let ImGUI know about this texture
     ImGUI::AddTexture(imageHash, m_sampleView.Color, ImGUI::kTextureFlagsDefault);

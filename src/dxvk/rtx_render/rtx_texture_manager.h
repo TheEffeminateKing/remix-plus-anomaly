@@ -197,7 +197,11 @@ namespace dxvk {
     // CS thread, once per frame. Frees the game texture entries of the images noteAppTextureReleased
     // queued at least kAppReleaseDelayFrames ago, and unbinds their views from ctx's resource slots.
     // An entry that a live instance still uses stays until a later frame.
-    void releaseAppTextures(DxvkContext* ctx);
+    // A delayFrames of 0 frees every entry no instance uses at once, for when the scene was just cleared.
+    void releaseAppTextures(DxvkContext* ctx, uint32_t delayFrames = kAppReleaseDelayFrames);
+
+    // CS thread. The memory of the images noteAppTextureReleased queued that releaseAppTextures has not let go yet.
+    VkDeviceSize pendingAppReleaseBytes();
 
     // CS thread. Adds the images queued by noteAppTextureReleased that releaseAppTextures has not let go yet.
     void countPendingAppReleases(std::unordered_map<const DxvkImage*, uint32_t>& counts) const;

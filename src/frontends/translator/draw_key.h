@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <limits>
 
@@ -93,6 +94,9 @@ namespace dxvk {
       XXH64_hash_t vsBytecode = 0;           // 0 = fixed function
       XXH64_hash_t psBytecode = 0;
       XXH64_hash_t declaration = 0;          // the vertex layout's hash
+      // The constants that place this copy of a mesh (rtx.worldSpaceCapture.instanceConstants), or 0. Copies drawn with
+      // one set of buffers and an identity world matrix are told apart by it.
+      XXH64_hash_t placement = 0;
 
       // Content that has no per-object version, compared by value.
       XXH64_hash_t vsConstants = 0;          // programmable VS: the constants in use
@@ -168,7 +172,8 @@ namespace dxvk {
         } range = { indices.id, indexBits, baseVertex, indexContent ? 0u : startIndex, indexContent ? 0u : primitiveCount,
                     minVertexIndex, numVertices, primitiveType, 0u, vsBytecode, declaration };
         static_assert(sizeof(range) == 56, "no implicit padding");
-        return XXH3_64bits_withSeed(&range, sizeof(range), h);
+        h = XXH3_64bits_withSeed(&range, sizeof(range), h);
+        return placement != 0 ? XXH3_64bits_withSeed(&placement, sizeof(placement), h) : h;
       }
 
       // The identity of draws whose buffers, offsets or counts change from frame to frame (rewritten buffers, user
@@ -272,6 +277,37 @@ namespace dxvk {
         h = XXH3_64bits_withSeed(parts, sizeof(parts), h);
         h = XXH3_64bits_withSeed(&textureTransform, sizeof(textureTransform), h);
         return includeWorld ? XXH3_64bits_withSeed(&objectToWorld, sizeof(objectToWorld), h) : h;
+      }
+    };
+
+    // The keys of a draw kept for later frames, so a draw with the same inputs does not hash them again. They hold while
+    // everything of the draw but its world matrix, place and reach is unchanged, which the owner makes sure of, and
+    // while the world matrix is the one they were made with.
+    struct DrawKeys {
+      bool valid = false;
+      bool versioned = false;
+      Matrix4 objectToWorld;
+      XXH64_hash_t identity = 0;
+      XXH64_hash_t inputs = 0;
+      XXH64_hash_t inputsNoWorld = 0;
+      XXH64_hash_t passInputs = 0;
+      XXH64_hash_t signature = 0;
+      XXH64_hash_t resetSignature = 0;
+
+      // passMaterial: the material identity passes are compared by (DrawInputs::passKey).
+      void refresh(const DrawInputs& in, XXH64_hash_t passMaterial) {
+        if (valid && std::memcmp(&objectToWorld, &in.objectToWorld, sizeof(objectToWorld)) == 0) {
+          return;
+        }
+        valid = true;
+        versioned = in.versioned();
+        objectToWorld = in.objectToWorld;
+        identity = in.identityKey();
+        inputs = in.inputsKey(true, true);
+        inputsNoWorld = in.inputsKey(true, false);
+        passInputs = in.passKey(passMaterial);
+        signature = in.contentSignature();
+        resetSignature = in.usesCoarseKey() ? 0 : in.resetSignature();
       }
     };
 

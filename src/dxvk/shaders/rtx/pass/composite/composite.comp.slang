@@ -61,6 +61,7 @@
 #include "rtx/algorithm/accumulate.slangh"
 #include "rtx/pass/sparse_rendering/sparse_rendering.slangh"
 #include "rtx/pass/sparse_rendering/compact_active_pixels.slangh"
+#define NUMOS_HAZE_SKY_SCREEN 1
 #include "numos/host/numos_host.slangh"
 
 static const bool kSkyProvider = COMPOSITE_SKY_PROVIDER != 0;

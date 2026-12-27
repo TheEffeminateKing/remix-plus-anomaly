@@ -65,6 +65,10 @@ namespace dxvk {
     // Without a context, they are released with the command list of the next update.
     void releaseBufferDescriptors(const Rc<DxvkContext>& ctx, bool gpuIdle);
 
+    // Drops the image references of the texture tables of every frame in flight. The next updates rewrite every slot.
+    // Only while the GPU is idle.
+    void releaseTextureDescriptors();
+
     VkDescriptorSet getGlobalBindlessTableSet(Table type) const;
 
     VkDescriptorSetLayout getGlobalBindlessTableLayout(Table type) const {

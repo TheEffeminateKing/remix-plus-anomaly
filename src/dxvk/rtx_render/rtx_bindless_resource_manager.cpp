@@ -315,6 +315,14 @@ namespace dxvk {
     }
   }
 
+  void BindlessResourceManager::releaseTextureDescriptors() {
+    for (auto& table : m_tables[Table::Textures]) {
+      // Without stored descriptors, createDescriptorSet writes every slot again.
+      table->imageDescriptors.clear();
+      table->descriptorResources.clear();
+    }
+  }
+
   BindlessResourceManager::BindlessTable::~BindlessTable() {
     if (layout != VK_NULL_HANDLE) {
       vkd()->vkDestroyDescriptorSetLayout(vkd()->device(), layout, nullptr);

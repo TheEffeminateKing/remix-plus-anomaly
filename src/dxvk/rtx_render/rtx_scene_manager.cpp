@@ -596,6 +596,10 @@ namespace dxvk {
     #define DEBUG_GEOMETRY_MEMORY 0
     constexpr VkMemoryPropertyFlags memoryProperty = DEBUG_GEOMETRY_MEMORY ? (VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
+    // The current positions stand for the previous ones (inheritPreviousPositions).
+    const bool previousWasCurrent = output.previousPositionBuffer.defined() &&
+                                    output.previousPositionBuffer.buffer() == output.historyBuffer[0];
+
     // Assume we won't need this, and update the value if required
     output.previousPositionBuffer = RaytraceBuffer();
 
@@ -640,7 +644,12 @@ namespace dxvk {
         sameLayout(input.color0Buffer, output.color0Buffer);
 
       if (canRefreshInPlace) {
-        RtxGeometryUtils::cacheVertexDataOnGPU(ctx, input, output);
+        if (RtxGeometryUtils::deferVertexUploads()) {
+          // Queued, so it stays behind an upload of the same buffer that is still waiting.
+          m_device->getCommon()->metaGeometryUtils().queueVertexDataUpload(input, output, false);
+        } else {
+          RtxGeometryUtils::cacheVertexDataOnGPU(ctx, input, output);
+        }
         m_instanceManager.notifySceneChanged();
       } else {
         result = ObjectCacheState::kUpdateBVH;
@@ -698,7 +707,12 @@ namespace dxvk {
         info.size = align(output.indexCount * indexStride, CACHE_LINE_SIZE);
         output.indexCacheBuffer = m_device->createBuffer(info, memoryProperty, DxvkMemoryStats::Category::RTXSceneGeometry, "Index Cache Buffer");
 
-        if (!RtxGeometryUtils::cacheIndexDataOnGPU(ctx, input, output)) {
+        // rtx.deferVertexUploads: as for an update below. Indices the GPU has to generate are written right away.
+        const bool deferUpload = RtxGeometryUtils::deferVertexUploads() && !needsSmoothNormals &&
+          drawCallState.getSkinningState().numBones == 0;
+        const bool deferIndices = deferUpload && input.isTopologyRaytraceReady();
+
+        if (!deferIndices && !RtxGeometryUtils::cacheIndexDataOnGPU(ctx, input, output)) {
           ONCE(Logger::err("processGeometryInfo: failed to cache index data on GPU"));
           return ObjectCacheState::kInvalid;
         }
@@ -708,7 +722,11 @@ namespace dxvk {
         info.size = align(vertexBufferSize, CACHE_LINE_SIZE);
         output.historyBuffer[0] = m_device->createBuffer(info, memoryProperty, DxvkMemoryStats::Category::RTXSceneGeometry, "Geometry Buffer");
 
-        RtxGeometryUtils::cacheVertexDataOnGPU(ctx, input, output, forceNormals);
+        if (deferUpload) {
+          m_device->getCommon()->metaGeometryUtils().queueVertexDataUpload(input, output, forceNormals, deferIndices);
+        } else {
+          RtxGeometryUtils::cacheVertexDataOnGPU(ctx, input, output, forceNormals);
+        }
 
         break;
       }
@@ -756,6 +774,10 @@ namespace dxvk {
         if (deferUpload) {
           m_device->getCommon()->metaGeometryUtils().queueVertexDataUpload(input, output, forceNormals);
         } else {
+          if (refreshThisFrame) {
+            // An upload of the same buffer queued earlier in the frame must not land after this one.
+            m_device->getCommon()->metaGeometryUtils().flushVertexDataUploads(ctx);
+          }
           RtxGeometryUtils::cacheVertexDataOnGPU(ctx, input, output, forceNormals);
         }
 
@@ -766,7 +788,9 @@ namespace dxvk {
 
         // Assign the previous buffer using the last slice (copy most params from the position, just change buffer).
         // Geometry built and refreshed in the same frame has no previous positions.
-        if (output.historyBuffer[1] != nullptr) {
+        if (refreshThisFrame && previousWasCurrent) {
+          output.previousPositionBuffer = output.positionBuffer;
+        } else if (output.historyBuffer[1] != nullptr) {
           output.previousPositionBuffer = RaytraceBuffer(DxvkBufferSlice(output.historyBuffer[1], 0, output.positionBuffer.length()), output.positionBuffer.offsetFromSlice(), output.positionBuffer.stride(), output.positionBuffer.vertexFormat());
         }
         break;
@@ -878,7 +902,8 @@ namespace dxvk {
     }
 
     vram_budget::processReleasedImports(ctx.ptr());
-    m_device->getCommon()->getTextureManager().releaseAppTextures(ctx.ptr());
+    m_device->getCommon()->getTextureManager().releaseAppTextures(
+      ctx.ptr(), m_clearedForLevelUnload ? 0 : RtxTextureManager::kAppReleaseDelayFrames);
     vram_budget::noteMaterialTexturesRefreshed(m_pReplacer->applyTextureRefreshes());
 
     logAccelMemoryBreakdown();
@@ -1887,17 +1912,9 @@ namespace dxvk {
         geo.positionBuffer.vertexFormat() != old.positionBuffer.vertexFormat()) {
       return false;
     }
-    // The copy below reads the other geometry's current buffer, which may still wait for its upload.
-    m_device->getCommon()->metaGeometryUtils().flushVertexDataUploads(ctx);
-    if (geo.historyBuffer[1] == nullptr || geo.historyBuffer[1]->info().size != geo.historyBuffer[0]->info().size ||
-        isAliasableGeometryBuffer(*geo.historyBuffer[1])) {
-      DxvkBufferCreateInfo desc = geo.historyBuffer[0]->info();
-      desc.usage &= ~kAliasableGeometryUsage;
-      geo.historyBuffer[1] = m_device->createBuffer(desc, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXSceneGeometry,
-                                                    "Geometry Buffer");
-    }
-    ctx->copyBuffer(geo.historyBuffer[1], 0, old.historyBuffer[0], 0, geo.historyBuffer[1]->info().size);
-    geo.previousPositionBuffer = RaytraceBuffer(DxvkBufferSlice(geo.historyBuffer[1], 0, geo.positionBuffer.length()),
+    // The other geometry's current buffer is read as the previous positions, without a copy: later updates write another
+    // buffer, and the reference keeps this one alive. A copy would end the batch of deferred uploads for every object.
+    geo.previousPositionBuffer = RaytraceBuffer(DxvkBufferSlice(old.historyBuffer[0], 0, geo.positionBuffer.length()),
                                                 geo.positionBuffer.offsetFromSlice(), geo.positionBuffer.stride(),
                                                 geo.positionBuffer.vertexFormat());
     // Previous positions count only in the frame of the update that set them (processSceneObject).
@@ -3275,6 +3292,16 @@ namespace dxvk {
           specularMetalPacked = paramBits | (tintBits << 16);
           hostEncodingFlags |= OPAQUE_SURFACE_MATERIAL_FLAG_METALLIC_FROM_SPECULAR;
         }
+      }
+
+      // A detail map over the albedo (LegacyMaterialData::detailTextureScale) takes the spec/gloss metalness words, which
+      // only materials with OPAQUE_SURFACE_MATERIAL_FLAG_METALLIC_FROM_SPECULAR use: texture index low, scale high.
+      const float detailTextureScale = opaqueMaterialData.getLayers().detailTextureScale;
+      if (specularMetalPacked == 0 && detailTextureScale > 0.f && !RtxOptions::useWhiteMaterialMode() &&
+          albedoOpacityTextureIndex != kSurfaceMaterialInvalidTextureIndex &&
+          secondaryTextureIndex != kSurfaceMaterialInvalidTextureIndex) {
+        specularMetalPacked = (secondaryTextureIndex & 0xFFFFu) |
+                              (uint32_t(glm::packHalf1x16(std::min(detailTextureScale, float(FLOAT16_MAX)))) << 16);
       }
 
       RtOpaqueSurfaceMaterial opaqueSurfaceMaterial{
@@ -5529,6 +5556,38 @@ namespace dxvk {
     if (ifTrue_andThenSetFalse(m_clearRequested)) {
       clear(ctx, /* needWfi = */ ctx != nullptr);
     }
+  }
+
+  void SceneManager::clearOnLevelUnload(const Rc<DxvkContext>& ctx, bool raytracedThisFrame) {
+    if (raytracedThisFrame) {
+      m_framesWithoutRaytracing = 0;
+      m_clearedForLevelUnload = false;
+      return;
+    }
+    // A single frame without ray tracing is no loading screen.
+    constexpr uint32_t kMinFramesWithoutRaytracing = 2;
+    m_framesWithoutRaytracing = std::min(m_framesWithoutRaytracing + 1, kMinFramesWithoutRaytracing);
+    if (m_clearedForLevelUnload || m_framesWithoutRaytracing < kMinFramesWithoutRaytracing ||
+        !RtxOptions::clearSceneOnLevelUnload()) {
+      return;
+    }
+
+    RtxTextureManager& textureManager = m_device->getCommon()->getTextureManager();
+    const VkDeviceSize pendingBytes = textureManager.pendingAppReleaseBytes();
+    if (pendingBytes < (VkDeviceSize(RtxOptions::levelUnloadMinReleasedMiB()) << 20)) {
+      return;
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    clear(ctx, /* needWfi = */ true);
+    // The clear waited for the GPU, and nothing was drawn since.
+    m_bindlessResourceManager.releaseTextureDescriptors();
+    m_clearedForLevelUnload = true;
+    textureManager.releaseAppTextures(ctx.ptr(), 0);
+    Logger::info(str::format("[LevelUnload] scene cleared on frame ", m_device->getCurrentFrameId(), ": the game released ",
+                             pendingBytes >> 20, " MiB of textures the scene held, ", textureManager.pendingAppReleaseBytes() >> 20,
+                             " MiB left, took ",
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), " ms"));
   }
 
   void SceneManager::manageTextureVram() {

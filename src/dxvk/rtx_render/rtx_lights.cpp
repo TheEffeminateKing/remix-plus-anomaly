@@ -1616,6 +1616,16 @@ XXH64_hash_t RtLight::getTransformedHash() const {
   }
 }
 
+void RtLight::scaleRadiance(const Vector3& scale) {
+  switch (m_type) {
+  case RtLightType::Sphere: m_sphereLight.scaleRadiance(scale); break;
+  case RtLightType::Rect: m_rectLight.scaleRadiance(scale); break;
+  case RtLightType::Disk: m_diskLight.scaleRadiance(scale); break;
+  case RtLightType::Cylinder: m_cylinderLight.scaleRadiance(scale); break;
+  case RtLightType::Distant: m_distantLight.scaleRadiance(scale); break;
+  }
+}
+
 Vector3 RtLight::getRadiance() const {
   switch (m_type) {
   default:

@@ -134,6 +134,10 @@ lss::Skeleton generateSkeleton(const size_t numBones,
         const float weight = weights == nullptr ? equalBlend : (*weights)[i * bonesPerVertex + j];
         if (weight > 0.00001) {
           const int ind = indices == nullptr ? j : (*indices)[i * bonesPerVertex + j];
+          // The indices come from the game's vertices.
+          if (ind < 0 || size_t(ind) >= numBones) {
+            continue;
+          }
           weightedPosSums[ind] += points[i] * weight;
           totalWeights[ind] += weight;
         }
@@ -433,6 +437,24 @@ void GameExporter::exportMaterials(const Export& exportData, ExportContext& ctx)
 
     // Mark whether to enable varying opacity
     ASSERT_OR_EXECUTE(shaderAttrs[ShaderAttr::Opacity].Set(matData.enableOpacity));
+
+    if (matData.enableEmission) {
+      const auto emissionInput = [&](const char* name, const pxr::SdfValueTypeName& type) {
+        return shaderPrim.CreateAttribute(pxr::TfToken(name), type, false, pxr::SdfVariabilityVarying);
+      };
+      emissionInput("inputs:enable_emission", pxr::SdfValueTypeNames->Bool).Set(true);
+      emissionInput("inputs:emissive_intensity", pxr::SdfValueTypeNames->Float).Set(matData.emissiveIntensity);
+      if (!matData.emissiveTexPath.empty()) {
+        const auto relToMaterialsEmissivePath =
+          std::filesystem::relative(computeLocalPath(matData.emissiveTexPath), fullMaterialBasePath).string();
+        const auto emissiveTexAttr = emissionInput("inputs:emissive_mask_texture", pxr::SdfValueTypeNames->Asset);
+        emissiveTexAttr.Set(pxr::SdfAssetPath(relToMaterialsEmissivePath));
+        emissiveTexAttr.SetColorSpace(pxr::TfToken("auto"));
+      } else {
+        emissionInput("inputs:emissive_color_constant", pxr::SdfValueTypeNames->Color3f).Set(
+          pxr::GfVec3f(matData.emissiveColor[0], matData.emissiveColor[1], matData.emissiveColor[2]));
+      }
+    }
 
     // Sampler State
     ASSERT_OR_EXECUTE(shaderAttrs[ShaderAttr::FilterMode].Set((uint32_t)lss::Mdl::Filter::vkToMdl(matData.sampler.filter)));
@@ -812,6 +834,7 @@ BufSet<T> GameExporter::reduceBufferSet(const BufSet<T>& bufSet, const ReducedId
       }
     }
     reducedBufSet[timeCode] = pxr::VtArray<T>(reducedBufScratch, reducedBufScratch + numElems);
+    delete[] reducedBufScratch;
   }
   return reducedBufSet;
 }

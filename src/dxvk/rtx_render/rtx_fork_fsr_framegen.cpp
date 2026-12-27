@@ -25,6 +25,10 @@
 #include "rtx_fork_hooks.h"
 #include "rtx_context.h"
 #include "rtx_camera.h"
+#include "rtx_shader_manager.h"
+#include "rtx/pass/framegen/hudless_refine.h"
+#include <rtx_shaders/hudless_refine.h>
+#include "dxvk_scoped_annotation.h"
 #include "../util/util_once.h"
 #include "../dxvk_device.h"
 #include "../dxvk_context.h"
@@ -46,12 +50,24 @@
 #define FFX_API_ENTRY
 
 #include <algorithm>
+#include <chrono>
 #include <initializer_list>
 #include <vector>
 
 namespace dxvk {
 
   namespace {
+    class HudLessRefineShader : public ManagedShader {
+      SHADER_SOURCE(HudLessRefineShader, VK_SHADER_STAGE_COMPUTE_BIT, hudless_refine)
+
+      BEGIN_PARAMETER()
+        SAMPLER2D(HUDLESS_REFINE_SCENE_INPUT)
+        SAMPLER2D(HUDLESS_REFINE_PRESENT_INPUT)
+        RW_TEXTURE2D(HUDLESS_REFINE_OUTPUT)
+      END_PARAMETER()
+    };
+    PREWARM_SHADER_PIPELINE(HudLessRefineShader);
+
     // Presents without frame generation inputs before frame generation is configured off.
     constexpr uint32_t kMaxConsecutiveSkips = 4;
     // Consecutive failed prepare dispatches before frame generation is turned off for the session.
@@ -404,6 +420,9 @@ namespace dxvk {
     std::lock_guard<std::mutex> lock(m_hudLessMutex);
     m_hudLessFormat = VK_FORMAT_UNDEFINED;
     m_hudLessRing = {};
+    m_hudLessScene = nullptr;
+    m_hudLessSceneView = nullptr;
+    m_hudLessPending = nullptr;
   }
 
   void DxvkFSRFrameGen::destroyContexts() {
@@ -444,7 +463,10 @@ namespace dxvk {
 
   Rc<DxvkImage> DxvkFSRFrameGen::copyHudLessColor(Rc<DxvkContext> ctx, const Rc<DxvkImage>& source) {
     std::lock_guard<std::mutex> lock(m_hudLessMutex);
-    if (m_hudLessFormat == VK_FORMAT_UNDEFINED || interpolateHud() || source == nullptr) {
+    m_hudLessPending = nullptr;
+    if (m_hudLessFormat == VK_FORMAT_UNDEFINED || interpolateHud() || source == nullptr ||
+        m_atRefreshRate.load(std::memory_order_relaxed) ||
+        m_presentGammaRamp.load(std::memory_order_relaxed)) {
       return nullptr;
     }
 
@@ -452,31 +474,94 @@ namespace dxvk {
     m_hudLessIndex = (m_hudLessIndex + 1) % kHudLessRingSize;
     const VkExtent3D extent = { m_hudLessExtent.width, m_hudLessExtent.height, 1 };
 
-    if (slot == nullptr || slot->info().extent != extent || slot->info().format != m_hudLessFormat) {
+    // FFX copies the HUD-less image into its previous-frame source, so it is also a transfer source.
+    const auto ensureImage = [&](Rc<DxvkImage>& image, const VkExtent3D& imageExtent, const char* name) {
+      if (image != nullptr && image->info().extent == imageExtent && image->info().format == m_hudLessFormat) {
+        return false;
+      }
       DxvkImageCreateInfo desc;
       desc.type = VK_IMAGE_TYPE_2D;
       desc.format = m_hudLessFormat;
       desc.flags = 0;
       desc.sampleCount = VK_SAMPLE_COUNT_1_BIT;
-      desc.extent = extent;
+      desc.extent = imageExtent;
       desc.numLayers = 1;
       desc.mipLevels = 1;
-      // FFX copies the HUD-less image into its previous-frame source, so it is also a transfer source.
-      desc.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      desc.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
       desc.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
-      desc.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+      desc.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
       desc.tiling = VK_IMAGE_TILING_OPTIMAL;
-      desc.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+      desc.layout = VK_IMAGE_LAYOUT_GENERAL;
 
-      slot = m_device->createImage(desc, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget, "fsr fg hud-less color");
-      ctx->changeImageLayout(slot, VK_IMAGE_LAYOUT_GENERAL);
-    }
+      image = m_device->createImage(desc, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget, name);
+      ctx->changeImageLayout(image, VK_IMAGE_LAYOUT_GENERAL);
+      return true;
+    };
+    ensureImage(slot, extent, "fsr fg hud-less color");
 
     // The present blit draws the game's back buffer 1:1 in the common case, so a nearest blit reproduces it exactly.
     const VkExtent3D sourceExtent = source->info().extent;
     const bool sameSize = sourceExtent.width == extent.width && sourceExtent.height == extent.height;
     RtxContext::blitImageHelper(ctx, source, slot, sameSize ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+
+    if (ensureImage(m_hudLessScene, { sourceExtent.width, sourceExtent.height, 1 }, "fsr fg hud-less scene")) {
+      m_hudLessSceneView = createHudLessView(m_hudLessScene, VK_IMAGE_USAGE_SAMPLED_BIT);
+    }
+    RtxContext::blitImageHelper(ctx, source, m_hudLessScene, VK_FILTER_NEAREST);
+    m_hudLessPending = slot;
     return slot;
+  }
+
+  Rc<DxvkImageView> DxvkFSRFrameGen::createHudLessView(const Rc<DxvkImage>& image, VkImageUsageFlags usage) const {
+    DxvkImageViewCreateInfo viewInfo;
+    viewInfo.type = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.format = image->info().format;
+    viewInfo.usage = usage;
+    viewInfo.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    viewInfo.minLevel = 0;
+    viewInfo.numLevels = 1;
+    viewInfo.minLayer = 0;
+    viewInfo.numLayers = 1;
+    return m_device->createImageView(image, viewInfo);
+  }
+
+  void DxvkFSRFrameGen::refineHudLessColor(Rc<DxvkContext> ctx, const Rc<DxvkImageView>& backBuffer) {
+    std::lock_guard<std::mutex> lock(m_hudLessMutex);
+    // Null for a present without a ray traced frame, and after a swap chain change dropped the images.
+    const Rc<DxvkImage> output = std::exchange(m_hudLessPending, nullptr);
+    if (output == nullptr || backBuffer == nullptr || backBuffer->imageInfo().sampleCount != VK_SAMPLE_COUNT_1_BIT) {
+      return;
+    }
+
+    ScopedGpuProfileZone(ctx, "FSR FG HUD-less refine");
+
+    if (m_hudLessSampler == nullptr) {
+      DxvkSamplerCreateInfo samplerInfo = {};
+      samplerInfo.magFilter = VK_FILTER_LINEAR;
+      samplerInfo.minFilter = VK_FILTER_LINEAR;
+      samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      samplerInfo.maxAnisotropy = 1.0f;
+      samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+      samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+      samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+      samplerInfo.compareOp = VK_COMPARE_OP_ALWAYS;
+      m_hudLessSampler = m_device->createSampler(samplerInfo);
+    }
+
+    ctx->bindResourceSampler(HUDLESS_REFINE_SCENE_INPUT, m_hudLessSampler);
+    ctx->bindResourceView(HUDLESS_REFINE_SCENE_INPUT, m_hudLessSceneView, nullptr);
+    ctx->bindResourceSampler(HUDLESS_REFINE_PRESENT_INPUT, m_hudLessSampler);
+    ctx->bindResourceView(HUDLESS_REFINE_PRESENT_INPUT, backBuffer, nullptr);
+    ctx->bindResourceView(HUDLESS_REFINE_OUTPUT, createHudLessView(output, VK_IMAGE_USAGE_STORAGE_BIT), nullptr);
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, HudLessRefineShader::getShader());
+
+    const VkExtent3D workgroups = util::computeBlockCount(output->info().extent, VkExtent3D { 16, 16, 1 });
+    ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+
+    // The bindings would keep the back buffer and the images alive past a swap chain change.
+    ctx->bindResourceView(HUDLESS_REFINE_SCENE_INPUT, nullptr, nullptr);
+    ctx->bindResourceView(HUDLESS_REFINE_PRESENT_INPUT, nullptr, nullptr);
+    ctx->bindResourceView(HUDLESS_REFINE_OUTPUT, nullptr, nullptr);
   }
 
   bool DxvkFSRFrameGen::prepare(const DxvkFrameInterpolationInfo& frame, uint64_t frameId, bool reset) {
@@ -580,9 +665,64 @@ namespace dxvk {
     return result;
   }
 
+  void DxvkFSRFrameGen::updateRefreshRateSkip(bool hasInputs, HWND window) {
+    using namespace std::chrono;
+    // The averages cover a few frames, and a state has to last before generation follows it, since every change makes the
+    // proxy wait for its presents. Generation comes back sooner than it goes.
+    constexpr float kSmoothing = 0.05f;
+    constexpr float kStopAfterMs = 2000.0f;
+    constexpr float kStartAfterMs = 400.0f;
+    constexpr float kStartMargin = 1.06f;
+    constexpr float kLongestFrameMs = 250.0f;
+
+    const steady_clock::time_point now = steady_clock::now();
+    const float presentMs = duration<float, std::milli>(now - m_lastPresentTime).count();
+    m_lastPresentTime = now;
+    // A menu or a loading screen says nothing about the frame rate, and keeps the state.
+    if (!hasInputs || presentMs > kLongestFrameMs) {
+      m_averagePresentMs = 0.0f;
+      m_skipDecisionMs = 0.0f;
+      return;
+    }
+    if (!skipAtRefreshRate()) {
+      m_atRefreshRate.store(false, std::memory_order_relaxed);
+      return;
+    }
+
+    if (now - m_refreshRateReadTime > seconds(5)) {
+      m_refreshRateReadTime = now;
+      MONITORINFOEXW monitor = {};
+      monitor.cbSize = sizeof(monitor);
+      DEVMODEW mode = {};
+      mode.dmSize = sizeof(mode);
+      const bool known = ::GetMonitorInfoW(::MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY), &monitor) &&
+                         ::EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1;
+      m_refreshPeriodMs = known ? 1000.0f / float(mode.dmDisplayFrequency) : 0.0f;
+    }
+    if (m_refreshPeriodMs == 0.0f) {
+      m_atRefreshRate.store(false, std::memory_order_relaxed);
+      return;
+    }
+
+    m_averagePresentMs = m_averagePresentMs == 0.0f ? presentMs : m_averagePresentMs + (presentMs - m_averagePresentMs) * kSmoothing;
+    const bool skipping = m_atRefreshRate.load(std::memory_order_relaxed);
+    const bool change = skipping ? m_averagePresentMs > m_refreshPeriodMs * kStartMargin : m_averagePresentMs <= m_refreshPeriodMs;
+    m_skipDecisionMs = change ? m_skipDecisionMs + presentMs : 0.0f;
+    if (m_skipDecisionMs < (skipping ? kStartAfterMs : kStopAfterMs)) {
+      return;
+    }
+    m_skipDecisionMs = 0.0f;
+    m_atRefreshRate.store(!skipping, std::memory_order_relaxed);
+    Logger::info(str::format("[FSRFG] real frames take ", m_averagePresentMs, " ms and the display refreshes every ", m_refreshPeriodMs,
+                             " ms: ", skipping ? "generating frames again" : "no frames need to be generated"));
+  }
+
   void DxvkFSRFrameGen::beginPresent(VkSwapchainKHR swapchain, const DxvkFrameInterpolationInfo& frame, bool enabled,
-                                     const vk::PresenterInfo& info) {
+                                     const vk::PresenterInfo& info, HWND window) {
     enabled = enabled && !hasFailedForSession();
+    updateRefreshRateSkip(enabled && frame.valid(), window);
+    const bool atRefreshRate = m_atRefreshRate.load(std::memory_order_relaxed);
+    enabled = enabled && !atRefreshRate;
 
     // Every configure, including the one that switches generation off before a context is destroyed, targets
     // the current proxy.
@@ -639,6 +779,7 @@ namespace dxvk {
       ++m_stats.disabled;
     }
     m_stats.generating = generate;
+    m_stats.atRefreshRate = atRefreshRate;
     ++m_stats.presents;
     m_stats.hudLess = hasInputs && frame.hudLessColor != nullptr;
     const bool logNow = m_stats.presents % kLogIntervalPresents == 0;
@@ -896,7 +1037,7 @@ namespace dxvk {
     std::lock_guard<dxvk::mutex> proxyLock(m_proxyMutex);
     DxvkFSRFrameGen& fsrFrameGen = m_device->getCommon()->metaFSRFrameGen();
     const bool selected = RtxOptions::frameGenerationType() == FrameGenerationType::FSR;
-    fsrFrameGen.beginPresent(m_swapchain, frameInterpolationInfo, selected && !m_disableForSession, m_info);
+    fsrFrameGen.beginPresent(m_swapchain, frameInterpolationInfo, selected && !m_disableForSession, m_info, m_window);
 
     // The proxy does not accept a pNext chain on the present info.
     const VkSemaphore presentSemaphore = m_presentSemaphores.at(m_imageIndex);

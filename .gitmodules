@@ -54,8 +54,8 @@
 	url = https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git
 [submodule "submodules/numos"]
 	path = submodules/numos
-	url = https://github.com/Kim2091/numos-sky.git
-	branch = main
+	url = https://github.com/TheEffeminateKing/numos-sky.git
+	branch = anomaly
 [submodule "submodules/sharc"]
 	path = submodules/sharc
 	url = https://github.com/NVIDIAGameWorks/Spatial-Hash-Radiance-Cache.git

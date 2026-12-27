@@ -201,6 +201,14 @@ public:
 
   const std::unordered_map<XXH64_hash_t, RtLight>& getLightTable() const { return m_lights; }
   const std::unordered_map<uint64_t, RtLight>& getExternallyTrackedLightTable() const { return m_externallyTrackedLights; }
+  // Calls visit(key, light) for every light made with the Remix API, with the key its replacements are looked up by.
+  template<typename Visitor>
+  void visitExternalLights(Visitor&& visit) const {
+    for (const auto& [handle, light] : m_externalLights) {
+      const auto modulated = m_externalLightModulations.find(handle);
+      visit(XXH64_hash_t(externalLightKey(handle)), modulated != m_externalLightModulations.end() ? modulated->second.steady : light);
+    }
+  }
   const Rc<DxvkBuffer> getLightBuffer() const { return m_lightBuffer; }
   const Rc<DxvkBuffer> getPreviousLightBuffer() const { return m_previousLightBuffer.ptr() ? m_previousLightBuffer : m_lightBuffer; }
   const Rc<DxvkBuffer> getLightMappingBuffer() const { return m_lightMappingBuffer; }
@@ -243,7 +251,8 @@ public:
   // and light matching. Remove external lights by calling light->markForGarbageCollection().
   RtLight* createExternallyTrackedLight(const RtLight& light);
   void updateExternallyTrackedLight(RtLight* light, const RtLight& newLight);
-  void addExternalLight(remixapi_LightHandle handle, const RtLight& rtlight);
+  // modulation multiplies the radiance after a replacement is applied (remixapi_LightInfoModulationEXT).
+  void addExternalLight(remixapi_LightHandle handle, const RtLight& rtlight, const std::optional<Vector3>& modulation = std::nullopt);
   void addExternalDomeLight(remixapi_LightHandle handle, const DomeLight& domeLight);
   void removeExternalLight(remixapi_LightHandle handle);
   void addExternalLightInstance(remixapi_LightHandle enabledLight);
@@ -302,6 +311,11 @@ private:
   void forgetExternalLight(remixapi_LightHandle handle);
   std::unordered_map<remixapi_LightHandle, ExternalLightReplacement> m_externalLightReplacements{};
   std::unordered_map<remixapi_LightHandle, AssetResolver::AssetKey> m_externalLightKeys{};
+  struct ExternalLightModulation {
+    RtLight steady;  // The light as the host defined it, before scale. m_externalLights holds the scaled light.
+    Vector3 scale;
+  };
+  std::unordered_map<remixapi_LightHandle, ExternalLightModulation> m_externalLightModulations{};
   // API lights whose definition or key changed since the last resolve.
   std::unordered_set<remixapi_LightHandle> m_changedExternalLights{};
   std::unordered_set<remixapi_LightHandle> m_loggedExternalLightReplacements{};

@@ -64,9 +64,12 @@ XXH64_hash_t LegacyMaterialData::computeIdentityHash() const {
     uint8_t roughnessEncoding;
     uint8_t specularMetalStrength;
     uint8_t padding[1];
+    float detailTextureScale;
+    uint32_t padding1;
   };
 
   LegacyMaterialIdentityHashData data{};
+  data.detailTextureScale = detailTextureScale;
   data.colorTextureHash0 = colorTextures[0].getImageHash();
   data.colorTextureHash1 = colorTextures[1].getImageHash();
   data.samplerHash0 = samplers[0].ptr() != nullptr ? samplers[0]->info().calculateHash() : kEmptyHash;
@@ -131,7 +134,9 @@ XXH64_hash_t LegacyMaterialData::computeIdentityHash() const {
       &LegacyMaterialIdentityHashData::isVertexColorBakedLighting,
       &LegacyMaterialIdentityHashData::roughnessEncoding,
       &LegacyMaterialIdentityHashData::specularMetalStrength,
-      &LegacyMaterialIdentityHashData::padding>(data);
+      &LegacyMaterialIdentityHashData::padding,
+      &LegacyMaterialIdentityHashData::detailTextureScale,
+      &LegacyMaterialIdentityHashData::padding1>(data);
 }
 
 // The option values the material records read, captured once per GPU-write batch.
@@ -276,6 +281,7 @@ template<> OpaqueMaterialData LegacyMaterialData::as() const {
   }
   if (getColorTexture2().isValid()) {
     opaqueMat.setSecondaryTexture(getColorTexture2());
+    opaqueMat.getLayers().detailTextureScale = detailTextureScale;
   }
   if (normalTexture.isValid()) {
     opaqueMat.setNormalTexture(normalTexture);
@@ -287,11 +293,15 @@ template<> OpaqueMaterialData LegacyMaterialData::as() const {
       opaqueMat.setSpecularMetalStrength(specularMetalStrength);
     }
   }
-  if ((emissiveTexture.isValid() || hasShaderEmission) && emissiveIntensity > 0.f) {
+  if (emitsLight()) {
     opaqueMat.setEmissiveColorTexture(emissiveTexture);
     opaqueMat.setEnableEmission(true);
     opaqueMat.setEmissiveIntensity(emissiveIntensity);
     if (hasShaderEmission) { opaqueMat.setEmissiveColorConstant(shaderEmissionColor); }
+  }
+  if (isDisplay) {
+    opaqueMat.setAlbedoOpacityTexture(TextureRef());
+    opaqueMat.setAlbedoConstant(Vector3(0.f));
   }
   // Indicate that we have an exact sampler to use on this material, directly from game
   if (getSampler().ptr()) {

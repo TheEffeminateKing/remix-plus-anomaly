@@ -209,6 +209,7 @@ namespace dxvk {
     // swap chain is also HDR10 (ST.2084); the blitter then encodes PQ at present.
     bool                      m_hdrBackBuffer = false;
     bool                      m_vsync    = true;
+    bool                      m_tearFreeFrameGen = false;
 
     bool                      m_dialog;
     bool                      m_lastDialog = false;

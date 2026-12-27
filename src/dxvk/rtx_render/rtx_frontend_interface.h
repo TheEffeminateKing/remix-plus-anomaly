@@ -465,6 +465,8 @@ namespace dxvk {
       bool inheritHistory(InstanceHandle handle, InstanceHandle from);
       // The motion history of deforming geometry since the last call (RetainedScene::HistoryStats).
       HistoryStats takeHistoryStats();
+      // Whether video memory is short (rtx.vramBudget), so nothing should be kept that can be made again.
+      bool videoMemoryShort() const;
       // Describes the instance and builds it at once, during this call, so the frontend can drop its own draw. The
       // result is queued for takeFeedback. A description with asset keys gets the mesh replacement the resolver has
       // for them.

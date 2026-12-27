@@ -42,6 +42,14 @@ namespace dxvk {
     uint32_t color0;
   };
 
+  // Which color the vertex capture writes, in D3D9RtxVertexCaptureData::unlitVertexColor.
+  enum class CapturedColorMode : uint32_t {
+    Output = 0,  // the vertex shader's COLOR0
+    Unlit,       // the color without the vertex shader's lighting
+    Tint,        // the hue of the vertex shader's COLOR0, for draws blended over the scene
+    AddedLight,  // the hue scaled by the color's strength, for draws added to the scene
+  };
+
   enum class CapturedVertexMembers {
     Position = 0,
     Texcoord0,

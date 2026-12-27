@@ -201,8 +201,13 @@ namespace dxvk {
         const D3D9CommonShader* pVertexShader = d3d9State().vertexShader->GetCommonShader();
         // Hashed once when the shader was created.
         vertexShaderHash = pVertexShader->GetBytecodeHash();
-        DxsoConstantMask kept;
-        vertexShaderHash = hashVertexShaderConstants(vertexShaderHash, keptConstants(kept));
+        if (m_worldSpaceDraw.blended) {
+          // The bones have a hash of their own (SkinningData::boneHash), and the vertices do not change with them.
+          vertexShaderHash = XXH3_64bits_withSeed("blended", 7, vertexShaderHash);
+        } else {
+          DxsoConstantMask kept;
+          vertexShaderHash = hashVertexShaderConstants(vertexShaderHash, keptConstants(kept));
+        }
       }
     }
 

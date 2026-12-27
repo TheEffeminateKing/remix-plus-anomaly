@@ -25,6 +25,7 @@
 #include "rtx/concept/surface/surface.slangh"
 #include "rtx/concept/surface_material/surface_material.slangh"
 #include "rtx/utility/packing.slangh"
+#include "rtx/utility/noise.slangh"
 #include "rtx/algorithm/resolve.slangh"
 #include "rtx/algorithm/volume_lighting.slangh"
 #include "rtx/algorithm/software_omm.slangh"
@@ -323,7 +324,7 @@ bool visibilityCandidateIsCutout(RayHitInfo rayHitInfo, const bool usePreviousTL
   }
 
   const Surface surface = surfaces[calculateSurfaceIndex(rayHitInfo)];
-  return surface.isBlendingDisabled && !surface.isClipPlaneEnabled;
+  return (surface.isBlendingDisabled || surface.isBlendedCutout) && !surface.isClipPlaneEnabled;
 }
 
 struct VisibilityResult {
@@ -468,6 +469,17 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
         if ((VisibilityMode & visibilityModeSimpleCutouts) && (cb.secondaryRayFlags & SECONDARY_RAY_FLAG_ALPHA_AS_OPAQUE) != 0 &&
             rayHitInfo.hitDistance >= cb.secondaryAlphaOpaqueDistance && visibilityCandidateIsCutout(rayHitInfo, usePreviousTLAS))
         {
+          // Below full coverage the surface lets a random share of the rays through, about as many as its holes would. The
+          // hash gives the same answer when the traversal reports a triangle twice.
+          if (cb.secondaryAlphaCoverage < 1.0f)
+          {
+            const uint coverageHash = uintHash(uint4(asuint(visibilityRay.direction.x), asuint(visibilityRay.direction.y),
+              cb.frameIdx, (uint(calculateSurfaceIndex(rayHitInfo)) << 12) ^ uint(rayHitInfo.primitiveIndex)));
+            if (float(coverageHash >> 8) * (1.0f / 16777216.0f) >= cb.secondaryAlphaCoverage)
+            {
+              continue;
+            }
+          }
           rayQuery.CommitNonOpaqueTriangleHit();
           if (!closestHitSearch)
           {

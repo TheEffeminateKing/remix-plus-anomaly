@@ -79,6 +79,7 @@ namespace dxvk {
       bool contextFailed = false;       // The proxy or the frame generation context could not be created.
       bool prepareFailed = false;       // The prepare dispatch kept failing, so frame generation is off for the session.
       std::string failureReason;        // The error behind contextFailed or prepareFailed, as the log prints it.
+      bool atRefreshRate = false;       // Real frames alone reach the display's refresh rate, so none are generated.
       bool generating = false;          // Frame generation is configured on for the latest present.
       std::string versionName;          // The frame generation version FFX picked. Empty without a context.
     };
@@ -95,17 +96,34 @@ namespace dxvk {
       return m_prepareFailedForSession.load(std::memory_order_acquire);
     }
 
-    // CS thread. Copies the Remix output into this frame's HUD-less image in the back buffer format.
-    // Returns null when the HUD is interpolated with the scene.
+    // CS thread. Copies the game target, holding the Remix output and nothing else yet, into this frame's HUD-less
+    // image in the back buffer format. Returns null when the HUD is interpolated with the scene.
     Rc<DxvkImage> copyHudLessColor(Rc<DxvkContext> ctx, const Rc<DxvkImage>& source);
+
+    // CS thread, after the game's last draw into the back buffer. Takes the presented color into this frame's HUD-less
+    // image wherever it only differs from the scene by a small resample or by rounding, so that is not taken for HUD.
+    void refineHudLessColor(Rc<DxvkContext> ctx, const Rc<DxvkImageView>& backBuffer);
+
+    // The present applies a gamma ramp, so every presented pixel differs from the HUD-less image and would count as HUD.
+    // The HUD is then interpolated with the scene.
+    void setPresentGammaRamp(bool active) {
+      m_presentGammaRamp.store(active, std::memory_order_relaxed);
+    }
 
     Stats getStats() const;
 
     RTX_OPTION("rtx.fsrfg", bool, interpolateHud, false,
       "Interpolates the whole presented image, HUD included, instead of drawing the current HUD over the generated "
-      "frame. When off, every pixel that differs from the Remix output counts as HUD and repeats the real frame. Turn "
-      "it on when a game changes the whole image after Remix draws it, for example with a gamma ramp, a post-process "
-      "pass or a scaled back buffer.");
+      "frame. When off, every pixel that clearly differs from the Remix output counts as HUD and repeats the real frame. "
+      "Turn it on when a game changes the colors of the whole image after Remix draws it, for example with a gamma ramp "
+      "or a post-process pass.");
+    RTX_OPTION("rtx.fsrfg", bool, tearFree, true,
+      "Presents without tearing while FSR frame generation is on, and without holding the frame rate to the display's "
+      "refresh rate. Frames that arrive faster than the display refreshes replace each other. Turn it off for the lowest latency.");
+    RTX_OPTION("rtx.fsrfg", bool, skipAtRefreshRate, true,
+      "Stops generating frames while the real frame rate alone reaches the display's refresh rate, since the display could "
+      "not show the generated frames. The time they cost then goes to real frames. Generation starts again when the real "
+      "frame rate falls below the refresh rate.");
     RTX_OPTION("rtx.fsrfg", bool, debugOverlay, false,
       "Draws the FidelityFX frame generation debug overlay: tear lines, pacing lines and a red bar on frames generated after a reset.");
 
@@ -119,9 +137,12 @@ namespace dxvk {
     void destroyFrameGenContext();
     void destroyContexts();
     void waitForPresents();
+    Rc<DxvkImageView> createHudLessView(const Rc<DxvkImage>& image, VkImageUsageFlags usage) const;
 
     // Submission thread, right before the proxy present: prepares and configures this frame.
-    void beginPresent(VkSwapchainKHR swapchain, const DxvkFrameInterpolationInfo& frame, bool enabled, const vk::PresenterInfo& info);
+    void beginPresent(VkSwapchainKHR swapchain, const DxvkFrameInterpolationInfo& frame, bool enabled, const vk::PresenterInfo& info, HWND window);
+    // Decides whether the real frame rate alone reaches the display's refresh rate (rtx.fsrfg.skipAtRefreshRate).
+    void updateRefreshRateSkip(bool hasInputs, HWND window);
     bool prepare(const DxvkFrameInterpolationInfo& frame, uint64_t frameId, bool reset);
     // Logs the error and records it as the reason the proxy or the frame generation context is missing.
     void setContextFailed(const std::string& reason);
@@ -154,6 +175,13 @@ namespace dxvk {
     bool m_resetNext = true;
     bool m_configuredEnabled = false;
     bool m_presentingReset = false;
+    std::chrono::steady_clock::time_point m_lastPresentTime;
+    std::chrono::steady_clock::time_point m_refreshRateReadTime;
+    float m_refreshPeriodMs = 0.0f;     // 0 when the refresh rate is unknown.
+    float m_averagePresentMs = 0.0f;    // 0 while there is no average.
+    float m_skipDecisionMs = 0.0f;      // How long the frame rate has called for the other state.
+    // The CS thread reads it to leave out the HUD-less copy.
+    std::atomic<bool> m_atRefreshRate = { false };
     uint32_t m_consecutiveSkips = 0;
     uint32_t m_consecutivePrepareFailures = 0;
     int32_t m_lastPrepareError = 0;
@@ -168,9 +196,15 @@ namespace dxvk {
     // Copies of the HUD-less image, one per frame in flight. The CS thread writes them and the proxy reads them.
     // The presenter sets the format and size, and VK_FORMAT_UNDEFINED means no copy.
     static constexpr uint32_t kHudLessRingSize = kDLFGMaxGPUFramesInFlight + 1;
+    std::atomic<bool> m_presentGammaRamp { false };
     std::mutex m_hudLessMutex;
     std::array<Rc<DxvkImage>, kHudLessRingSize> m_hudLessRing;
     uint32_t m_hudLessIndex = 0;
+    // The scene at the game target's size, read by the refinement, and the image it refines this frame.
+    Rc<DxvkImage> m_hudLessScene;
+    Rc<DxvkImageView> m_hudLessSceneView;
+    Rc<DxvkImage> m_hudLessPending;
+    Rc<DxvkSampler> m_hudLessSampler;
     VkFormat m_hudLessFormat = VK_FORMAT_UNDEFINED;
     VkExtent2D m_hudLessExtent = { 0, 0 };
   };

@@ -521,7 +521,7 @@ void resolveVertex<T: IBasePayloadState>(
     // Alpha-tested surfaces are solid with SECONDARY_RAY_FLAG_ALPHA_AS_OPAQUE where the leg that reaches them is at
     // least cb.secondaryAlphaOpaqueDistance long. The resolve then stops at that cutout, and the path samples no
     // opacity transmission lobe there. A leg starts at the previous interaction, so it is never longer than the ray.
-    if ((secondaryRayFlags & SECONDARY_RAY_FLAG_ALPHA_AS_OPAQUE) != 0 && surface.isBlendingDisabled &&
+    if ((secondaryRayFlags & SECONDARY_RAY_FLAG_ALPHA_AS_OPAQUE) != 0 && cb.secondaryAlphaCoverage >= 1.0f && (surface.isBlendingDisabled || surface.isBlendedCutout) &&
         rayInteraction.hitDistance >= cb.secondaryAlphaOpaqueDistance)
     {
       opaqueSurfaceMaterialInteraction.opacity = 1.0f;

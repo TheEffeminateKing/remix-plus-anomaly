@@ -202,6 +202,16 @@ uint32_t getFirstBillboardIndex() const { return m_firstBillboard; }
   // (transform, material, or geometry change).  New instances default to dirty.
   bool isBlasDirty() const { return m_blasDirty; }
   void clearBlasDirty() { m_blasDirty = false; }
+  // The view model's placement relative to a point at the camera (rtx.viewModel.cameraRelative), set for the frame by
+  // InstanceManager::createViewModelInstance. Null for every other instance, and for a portal's virtual copy.
+  struct CameraRelativePlacement {
+    VkTransformMatrixKHR transform;
+    Vector3 origin;
+    uint32_t frame = kInvalidFrameIndex;
+  };
+  const CameraRelativePlacement* getCameraRelativePlacement(uint32_t currentFrame) const {
+    return m_cameraRelative.frame == currentFrame && isViewModelNonReference() && !isViewModelVirtual() ? &m_cameraRelative : nullptr;
+  }
   bool isBillboardGeometryDirty() const { return m_billboardGeometryDirty; }
   void clearBillboardGeometryDirty() { m_billboardGeometryDirty = false; }
 
@@ -292,6 +302,7 @@ private:
   bool m_isCreatedByRenderer = false;
   bool m_isSubsurface = false;
   bool m_blasDirty = true;  // Needs reprocessing in mergeInstancesIntoBlas; starts dirty for new instances
+  CameraRelativePlacement m_cameraRelative;
   bool m_billboardGeometryDirty = true;  // Needs initial geometry info generation for billboard-derived layout
   BlasEntry* m_linkedBlas = nullptr;
   XXH64_hash_t m_materialHash = kEmptyHash;
@@ -492,7 +503,7 @@ public:
   RtInstance* createInstanceCopy(const RtInstance& reference, bool generateValidID = true);
 
   // Creates a view model instance from the reference and adds it to the instance pool
-  RtInstance* createViewModelInstance(Rc<DxvkContext> ctx, const RtInstance& reference, const Matrix4d& perspectiveCorrection, const Matrix4d& prevPerspectiveCorrection);
+  RtInstance* createViewModelInstance(Rc<DxvkContext> ctx, const RtInstance& reference, const Matrix4d& perspectiveCorrection, const Matrix4d& prevPerspectiveCorrection, const Vector3& cameraPosition);
 
   // Creates view model instances and their virtual counterparts
   void createViewModelInstances(Rc<DxvkContext> ctx, const CameraManager& cameraManager, const RayPortalManager& rayPortalManager);

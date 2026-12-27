@@ -52,6 +52,14 @@ vec3 skyProviderHazeSky(vec3 skyRadiance, vec3 originWorld, vec3 directionWorld,
     return skyRadiance;
   }
   vec3 transmittance;
+#ifndef RAY_TRACING_PRIMARY_RAY
+  if (nodes == 1u && (cb.secondaryRayFlags & SECONDARY_RAY_FLAG_SKY_HAZE_TABLE) != 0u)
+  {
+    const vec3 fog = numosHazeSkyFromTable(skyArgs, originWorld, directionWorld, AtmosphereHazeSkyTable,
+                                           AtmosphereSkyViewSampler, transmittance);
+    return skyRadiance * transmittance + fog * cb.skyRadianceUnscale;
+  }
+#endif
   const vec3 inScatter = numosHazeSegment(skyArgs, originWorld, directionWorld, floatMax, nodes,
                                           /*includeAir=*/ false, transmittance);
   return skyRadiance * transmittance + inScatter * cb.skyRadianceUnscale;

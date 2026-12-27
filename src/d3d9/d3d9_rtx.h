@@ -10,11 +10,13 @@
 
 #include <array>
 #include <atomic>
+#include <deque>
 #include <memory>
 #include <vector>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include "../util/util_frame_hash_map.h"
 #include <string>
 
 #include "../util/thread.h"
@@ -67,6 +69,9 @@ namespace dxvk {
     RTX_OPTION("rtx", bool, useVertexCapturedNormals, true, "When enabled, vertex normals are read from the input assembler and used in raytracing.  This doesn't always work as normals can be in any coordinate space, but can help sometimes.");
     RTX_OPTION("rtx", bool, useVertexCapturedTexcoords, false, "When enabled, vertex shader output texcoords always override input texcoords from the vertex declaration. Enable for games where the vertex shader applies meaningful UV transformations that should be used for ray tracing (e.g. animated UVs via shader constants).");
     RTX_OPTION("rtx", bool, useWorldMatricesForShaders, true, "When enabled, Remix will utilize the world matrices being passed from the game via D3D9 fixed function API, even when running with shaders.  Sometimes games pass these matrices and they are useful, however for some games they are very unreliable, and should be filtered out.  If you're seeing precision related issues with shader vertex capture, try disabling this setting.");
+    RTX_OPTION("rtx", bool, recycleVertexCaptureBuffers, true,
+               "CPU performance optimization. Reuses the buffers that vertex capture writes once the GPU has finished with them, instead of "
+               "creating a new buffer for every captured draw. The traced result is the same.");
     RTX_OPTION("rtx", bool, enableIndexBufferMemoization, true, "CPU performance optimization, should generally be enabled.  Will reduce main thread time by caching processIndexBuffer operations and reusing when possible, this will come at the expense of some CPU RAM.");
     RTX_OPTION("rtx", uint32_t, geometryHashMemoSelfCheckFrames, 0,
                "Diagnostic for the geometry hash memo: every this many frames, every memo hit is hashed again in full "
@@ -125,12 +130,52 @@ namespace dxvk {
                  "Comma-separated vertex shader constant names that change often but do not move the captured geometry, such as "
                  "the camera position or a normal map strength. They are left out of the geometry hash and the change test, so "
                  "geometry keeps its identity while they change. A constant listed here that does move vertices leaves stale geometry.");
+      RTX_OPTION("rtx.worldSpaceCapture", std::string, instanceConstants, "",
+                 "Comma-separated vertex shader constant names that place one instance of a mesh, besides "
+                 "rtx.worldSpaceCapture.objectToWorldConstant, such as the tree transform of a foliage shader. Draws of one mesh "
+                 "that differ in them are separate objects: rtx.worldSpaceCapture.skipRepeatPasses keeps them all, and each "
+                 "one's unchanged capture is reused. A constant larger than one matrix places a batch of copies, in records of "
+                 "four registers: three rows of a transform and one register of other data.");
+      RTX_OPTION("rtx.worldSpaceCapture", bool, singleSceneTarget, false,
+                 "Ray traces only the draws into the first scene-sized render target that depth-tested geometry goes to in a "
+                 "frame. Later draws into another one, such as a screen distortion buffer, stay raster. Turn it on for games "
+                 "whose effect buffers show up in the ray traced scene.");
+      RTX_OPTION("rtx.worldSpaceCapture", bool, rayTracedDepthForEffects, false,
+                 "Gives the effects a game draws into a separate target after the scene, such as a screen distortion buffer, the "
+                 "ray traced image's depth to test against. Turn it on when such effects show through walls. It needs "
+                 "rtx.worldSpaceCapture.offscreenScene and rtx.worldSpaceCapture.singleSceneTarget, and the effects have to "
+                 "use the scene's depth buffer and come after all of its geometry.");
       RTX_OPTION("rtx.worldSpaceCapture", bool, hashCapturedConstantsOnly, false,
                  "Reads each vertex shader to find the constants that can reach the outputs a world-space capture keeps "
                  "(position, the captured texture coordinate, normal and color). Only those constants decide whether a "
                  "draw's capture is redone, so constants that only feed fog, lighting or shadow outputs no longer cost a "
                  "capture each frame. Shaders the reader does not understand hash every constant, as with this off. "
                  "It changes the geometry hashes of captured draws, so set it before making replacements or hash lists.");
+      RTX_OPTION("rtx.worldSpaceCapture", bool, blendXRayBones, true,
+                 "Ray traces the animated models of X-Ray engine games (S.T.A.L.K.E.R.) with their bones, as fixed-function "
+                 "vertex blending, instead of capturing the vertices their shader moved. The meshes then have a bind pose and "
+                 "a skeleton in captures, a replacement mesh can follow the bones, and the models keep the normals they were "
+                 "made with. A model whose vertices are not in the engine's layout is captured as before.");
+      RTX_OPTION("rtx.worldSpaceCapture", bool, recaptureOnlyMismatches, true,
+               "When a draw whose capture was skipped does not match the scene's copy, captures only that draw again instead of "
+               "every draw. CPU performance optimization for scenes where some objects change every frame.");
+    RTX_OPTION("rtx.worldSpaceCapture", bool, reuseUnchangedDraws, true,
+                 "A captured draw whose inputs all equal the last frame's reuses that frame's preparation and is not "
+                 "rasterized again, which saves most of its CPU cost. Off prepares and rasterizes every draw.");
+      RTX_OPTION("rtx.worldSpaceCapture", uint32_t, reuseDrawsAfterFrames, 600,
+                 "A draw that reuseUnchangedDraws could reuse may have been missing for up to this many frames, for example "
+                 "while its object was off screen, as long as the scene still has the object (rtx.d3d9v2.keepUndrawnFrames). "
+                 "1 = only draws of the last frame.");
+      RTX_OPTION("rtx.worldSpaceCapture", bool, decideReusedDrawsLater, true,
+                 "Draws that reuseUnchangedDraws reuses are matched with the scene's objects on a worker thread, which takes "
+                 "that work off the game's thread. A reused draw that turns out to need an update gets it one frame later.");
+      RTX_OPTION("rtx.worldSpaceCapture", bool, reuseResolvedMatrices, true,
+                 "Draws with the same vertex shader, matrices and camera as an earlier draw take its placement instead of working "
+                 "it out again. Not used with autoDetect, relativeClipMatrices or boolGatedConstants. "
+                 "reuseUnchangedDrawsCheckFrames checks these results too, logged as [CaptureReuse] mismatch.");
+      RTX_OPTION("rtx.worldSpaceCapture", uint32_t, reuseUnchangedDrawsCheckFrames, 0,
+                 "Debug: every this many frames, draws that reuseUnchangedDraws would reuse are prepared in full and compared. "
+                 "Differences are logged as [DrawReuse] mismatch. 0 = off.");
       RTX_OPTION("rtx.worldSpaceCapture", std::string, albedoSamplers, "",
                  "Comma-separated pixel shader sampler names that hold the albedo texture, in order of preference. When the "
                  "bound pixel shader has one of them, its texture is the draw's color texture instead of the texture in stage 0, "
@@ -139,6 +184,20 @@ namespace dxvk {
                  "Reads from the pixel shader what a draw's alpha test compares. The test compares the alpha the shader writes, "
                  "which is not always the color texture's own alpha. Foliage whose shader inverts or scales it, for example, is "
                  "missing or cut the wrong way round without this option.");
+      RTX_OPTION("rtx.worldSpaceCapture", bool, solidWithoutTransparentTexels, false,
+                 "Traces an alpha-tested surface as a solid one when every texel of its color texture passes the test, which looks "
+                 "the same and is faster. Turn it off if replacement textures with holes are used on such surfaces.");
+      RTX_OPTION("rtx.worldSpaceCapture", uint32_t, blendedCutoutAlpha, 0,
+                 "Traces surfaces that are alpha-tested, write depth and are also blended, such as leaves with soft edges, as "
+                 "cutouts without the blending, which is faster. The value is the lowest alpha, from 1 to 255, that is still "
+                 "visible; a higher limit in the game's own alpha test is kept. 0 keeps the blending.");
+      RTX_OPTION("rtx.worldSpaceCapture", std::string, detailSamplers, "",
+                 "Comma-separated pixel shader sampler names that hold a detail texture, tiled over the albedo texture and "
+                 "multiplied with it. The surface's albedo becomes albedo * detail * 2, as games that lay a gray detail map "
+                 "over a low resolution base map draw it. Needs rtx.worldSpaceCapture.detailScaleConstants.");
+      RTX_OPTION("rtx.worldSpaceCapture", std::string, detailScaleConstants, "",
+                 "Comma-separated vertex shader constant names whose x component scales the albedo texture coordinates to those "
+                 "of the texture of rtx.worldSpaceCapture.detailSamplers.");
       RTX_OPTION("rtx.worldSpaceCapture", std::string, materialColorConstants, "",
                  "Comma-separated shader constant names that hold a material's base color in rgb, in order of preference, looked "
                  "up in the pixel shader and then the vertex shader. The color multiplies the draw's albedo, and colors draws "
@@ -163,6 +222,15 @@ namespace dxvk {
                  "texture's color times rtx.worldSpaceCapture.emissiveIntensity is the draw's emitted light.");
       RTX_OPTION("rtx.worldSpaceCapture", float, emissiveIntensity, 1.f,
                  "The emissive intensity of the self-illumination maps of rtx.worldSpaceCapture.emissiveSamplers.");
+      RTX_OPTION("rtx.worldSpaceCapture", std::string, displaySamplers, "",
+                 "Comma-separated pixel shader sampler names that hold the picture of a screen in the world, such as a handheld "
+                 "device's. A draw that samples one emits the picture and has no lit color of its own. While the screen is on it "
+                 "is solid, so the surface behind it does not show through.");
+      RTX_OPTION("rtx.worldSpaceCapture", std::string, displayLevelConstants, "",
+                 "Comma-separated pixel shader constant names that hold how far a screen of rtx.worldSpaceCapture.displaySamplers "
+                 "is switched on in x and its brightness in z. Without one the screen counts as fully on.");
+      RTX_OPTION("rtx.worldSpaceCapture", float, displayIntensity, 1.f,
+                 "The emissive intensity of the screens of rtx.worldSpaceCapture.displaySamplers.");
       RTX_OPTION("rtx.worldSpaceCapture", std::string, glossSamplers, "",
                  "Comma-separated pixel shader sampler names that hold a gloss or smoothness map, in order of preference. The "
                  "texture becomes the draw's roughness map, read as one minus its red channel.");
@@ -178,6 +246,13 @@ namespace dxvk {
       RTX_OPTION("rtx.worldSpaceCapture", bool, captureVertexColor, false,
                  "Takes the vertex color a world-space captured draw's vertex shader writes, also when a pixel shader is bound. "
                  "Turn it on for games that keep the colors of plain surfaces in their vertices, such as a brick's color.");
+      RTX_OPTION("rtx.worldSpaceCapture", bool, unlitVertexColorTint, false,
+                 "Tints a world-space captured draw with its vertex color when its vertex shader passes on the mesh's own "
+                 "color, without any shader constant, as particles and glows do. A draw blended over the scene takes only "
+                 "the color's hue and keeps its brightness. A draw added to the scene also gets dimmer with a darker color. The "
+                 "color's alpha is not used. Colors a shader computes from lighting constants are left out. Turn it on when effects show their "
+                 "texture's color instead of the color the game gives them. It has no effect with "
+                 "rtx.worldSpaceCapture.captureVertexColor, which takes every color whole.");
       RTX_OPTION("rtx.worldSpaceCapture", bool, skipAlbedoLessDraws, false,
                  "Leaves out of ray tracing the world-space captured draws whose pixel shader samples textures but names none of "
                  "rtx.worldSpaceCapture.albedoSamplers, as depth, normal or occlusion prepasses. Keep it off for games that color "
@@ -632,6 +707,32 @@ namespace dxvk {
 
     DxvkBufferSlice allocVertexCaptureBuffer(const VkDeviceSize size);
 
+    // rtx.recycleVertexCaptureBuffers: capture buffers by size class, the least recently used first.
+    struct PooledCaptureBuffer {
+      Rc<DxvkBuffer> buffer;
+      uint32_t lastUsedFrame;
+    };
+    std::unordered_map<VkDeviceSize, std::deque<PooledCaptureBuffer>> m_captureBufferPool;
+    uint64_t m_captureBuffersReused = 0;
+    uint64_t m_captureBuffersCreated = 0;
+    void trimCaptureBufferPool();
+
+    // rtx.worldSpaceCapture.blendXRayBones: a skinned vertex range decoded into the layout of the GPU skinning, by the
+    // version of its vertex buffer. The bind pose never changes, so a range is decoded once.
+    struct BlendMesh {
+      Rc<DxvkBuffer> buffer;  // Null when the range cannot be blended
+      uint32_t bonesPerVertex = 0;
+      uint32_t minBone = 0;
+      uint32_t maxBone = 0;
+      uint32_t lastUsedFrame = 0;
+    };
+    std::unordered_map<XXH64_hash_t, BlendMesh> m_blendMeshes;
+    // The matrix an object was last placed with, by capture slot. A draw with unchanged inputs keeps it, since a matrix
+    // recovered by dividing the camera out differs in its last bits while the object stands still.
+    std::unordered_map<XXH64_hash_t, Matrix4> m_blendPlaces;
+    uint64_t m_blendedDraws = 0;
+    uint64_t m_blendRejected = 0;
+
     // [PerfD3D9] d3d9ThreadCpuMsPerFrame (rtx.profile.detailedLogging), see sampleThreadCpuForPerfLog().
     bool m_perfThreadCpuValid = false;
     DWORD m_perfThreadId = 0;
@@ -669,11 +770,21 @@ namespace dxvk {
     struct VertexContext {
       uint32_t stride = 0;
       uint32_t offset = 0;
-      DxvkBufferSlice buffer;
+      const DxvkBufferSlice* pUserBuffer = nullptr;  // user-pointer draws, which have no pVBO
       DxvkBufferSliceHandle mappedSlice;
       D3D9CommonBuffer* pVBO = nullptr;
       bool canUseBuffer;
     };
+
+    // Hands the cards of a smoke, fire or muzzle flash draw to ParticleVolumes. False leaves the draw to ray tracing.
+    bool collectParticleVolumes(const VertexContext vertexContext[caps::MaxStreams], const DrawContext& drawContext);
+
+    BlendMesh decodeBlendMesh(const VertexContext vertexContext[caps::MaxStreams], int64_t firstVertex, uint32_t vertexCount,
+                              uint32_t boneRegisters);
+    // Finds the bones and the decoded vertices of the draw being prepared.
+    // Returns null when its vertices have to be captured.
+    const BlendMesh* prepareShaderBlend(const VertexContext vertexContext[caps::MaxStreams], int64_t firstVertex,
+                                        uint32_t vertexCount, SkinningData& skinning);
 
     static bool isPrimitiveSupported(const D3DPRIMITIVETYPE PrimitiveType) {
       return (PrimitiveType == D3DPT_TRIANGLELIST || PrimitiveType == D3DPT_TRIANGLEFAN || PrimitiveType == D3DPT_TRIANGLESTRIP);
@@ -696,16 +807,33 @@ namespace dxvk {
     // rtx.worldSpaceCapture.materialColorConstants: multiplies the active material's albedo by the bound shaders'
     // material color.
     void applyMaterialColor();
+    // rtx.worldSpaceCapture.detailSamplers: gives the active material its detail texture and scale.
+    void applyDetailTexture();
+    // rtx.worldSpaceCapture.instanceConstants: hash of the bound shader's instance placement constants, or kEmptyHash.
+    // singleOnly leaves out constants larger than one matrix: an array places a batch of copies, whose members change with
+    // the view, so it tells passes of one frame apart but does not identify an object from frame to frame.
+    XXH64_hash_t instanceConstantsKey(bool singleOnly);
+    // Reads where rtx.worldSpaceCapture.instanceConstants place the draw: m_instancePlacement for one copy, or
+    // m_instancePlaces for a batch. False when the draw has none.
+    bool resolveInstancePlaces();
+    Matrix4 m_instancePlacement;
+    std::vector<std::pair<uint32_t, Vector4>> m_instancePlaces;
+    // rtx.worldSpaceCapture.logChangingConstants: where a frame's screen-space draws fall around its scene.
+    struct { uint32_t before = 0, otherTarget = 0, after = 0, injected = 0; } m_uiTrace;
     // rtx.worldSpaceCapture.normalSamplers and glossSamplers: the texture stages of the bound pixel shader's normal and
     // gloss samplers, cached per shader.
     struct PbrStages {
       uint32_t normal = kNoAlbedoStage;
       uint32_t gloss = kNoAlbedoStage;
       uint32_t emissive = kNoAlbedoStage;
+      uint32_t display = kNoAlbedoStage;
+      uint32_t displayLevel = kNoAlbedoStage;  // a pixel shader constant register
     };
     PbrStages findPbrStages();
     // Gives the active material the normal and roughness maps the bound pixel shader samples.
     void applyPbrTextures();
+    // Makes a draw that shows a screen's picture (rtx.worldSpaceCapture.displaySamplers) emit it.
+    void applyDisplay(const PbrStages& stages);
     // Gives a draw whose color texture is in rtx.glowTextures that texture's bright texels as its emissive map.
     void applyGlow();
     struct GlowTexture {
@@ -786,7 +914,7 @@ namespace dxvk {
     std::unordered_set<XXH64_hash_t> m_autoTaggedTextures;
     // The float registers each vertex shader declares in its constant table, so registers it never reads, which keep
     // other draws' values, stay out of the identity hashes. Empty for a shader without a constant table.
-    std::unordered_map<XXH64_hash_t, std::vector<bool>> m_declaredRegisters;
+    std::unordered_map<XXH64_hash_t, DxsoConstantMask> m_undeclaredRegisters;
     void recordDrawCensus(PrepareDrawFlags flags);
     void logDrawCensus();
 
@@ -829,6 +957,8 @@ namespace dxvk {
       std::string cameraSource;
       std::string substituteSource;
       std::string ignoredSource;
+      uint64_t captureGeneration = ~0ull;   // the option generation resolveWorldSpaceCapture last read its names in
+      uint64_t instanceGeneration = ~0ull;  // the same for instanceConstantsKey
       std::string sharedCameraSource;
       std::string albedoSource;
       std::string materialColorSource;
@@ -847,7 +977,17 @@ namespace dxvk {
       std::vector<std::string> gloss;
       std::string emissiveSource;
       std::vector<std::string> emissive;
+      std::string displaySource;
+      std::vector<std::string> display;
+      std::string displayLevelSource;
+      std::vector<std::string> displayLevel;
       std::vector<std::string> ignored;
+      std::string instanceSource;
+      std::vector<std::string> instance;
+      std::string detailSource;
+      std::vector<std::string> detail;
+      std::string detailScaleSource;
+      std::vector<std::string> detailScale;
       std::vector<std::string> sharedCamera;
       std::vector<std::pair<std::string, std::string>> substitutes;
     } m_worldSpaceNames;
@@ -862,7 +1002,7 @@ namespace dxvk {
       // Vertex shader float constant registers and the values the capture replay writes to them.
       std::vector<std::pair<uint32_t, Vector4>> patches;
       // Registers of ignored constants, left out of the hashes.
-      std::vector<uint32_t> unhashed;
+      DxsoConstantMask unhashed = {};
       // The object-to-world matrix the replay writes, which places the object for the frontend's instance matching.
       // Identity when the draw writes none, and for a camera-relative draw, whose matrix only holds the camera position.
       Matrix4 placement;
@@ -885,6 +1025,11 @@ namespace dxvk {
       bool cameraUnconfirmed = false;
       // The camera-relative draw darkens what is behind it, as a drop shadow does.
       bool relativeMultiply = false;
+      // The matrix placement rounds, when the draw is placed by one matrix.
+      std::optional<Matrix4> objectToWorld;
+      // rtx.worldSpaceCapture.blendXRayBones: the draw has bones instead of captured vertices (prepareShaderBlend).
+      bool blended = false;
+      Matrix4 blendObjectToWorld;
     } m_worldSpaceDraw;
 
     ShaderSceneMotion m_sceneMotion;
@@ -897,7 +1042,7 @@ namespace dxvk {
     DxvkBufferSlice captureScratch();
 
     // Mesh ranges ray traced this frame, for rtx.worldSpaceCapture.skipRepeatPasses.
-    std::unordered_set<XXH64_hash_t> m_worldSpaceSentMeshes;
+    FrameHashMap<bool> m_worldSpaceSentMeshes;
     // Identifies the mesh range a draw reads, without its shader or constants.
     XXH64_hash_t meshRangeKey(const VertexContext vertexContext[caps::MaxStreams], const DrawContext& drawContext) const;
     // Identifies where the captured draw stands, to tell another pass of a mesh from a copy of it elsewhere.
@@ -912,7 +1057,7 @@ namespace dxvk {
       std::array<uint64_t, 4> handles = {};
       uint32_t frame = 0;
     };
-    std::unordered_map<XXH64_hash_t, SceneMeshHandles> m_sceneMeshHandles;
+    fast_unordered_cache<SceneMeshHandles> m_sceneMeshHandles;
     std::unordered_set<uint64_t> m_shadowKeptThisFrame;
     uint32_t m_shadowFrame = 0;
     uint32_t m_shadowDraws = 0;
@@ -1049,6 +1194,9 @@ namespace dxvk {
     // True when the view is the main camera moved on by up to about twice its last frame's motion, which lets a fast
     // camera keep its draws although the main camera was chosen a frame earlier.
     bool isMainCameraInMotion(const Matrix4& worldToView) const;
+    // For a view with the main camera's projection. With one scene target per frame it is the scene's camera however far it
+    // turned, so a quick turn does not place the draws that divide it out, such as grass, with the last frame's camera.
+    bool isSceneCamera(const Matrix4& worldToView) const;
     // True when the main camera's view changed in the last frame.
     bool mainCameraMoved() const;
     // rtx.worldSpaceCapture.relativeClipMatrices: the cameras this frame's draws gave, and per vertex shader the register
@@ -1116,6 +1264,8 @@ namespace dxvk {
     void processVertices(const VertexContext vertexContext[caps::MaxStreams], int vertexIndexOffset, RasterGeometry& geoData);
 
     bool processRenderState(XXH64_hash_t meshKey);
+    // processRenderState's first half, everything but the textures.
+    void processTransforms(XXH64_hash_t meshKey);
 
     template<bool FixedFunction>
     bool processTextures();
@@ -1141,9 +1291,122 @@ namespace dxvk {
     XXH64_hash_t captureInputsKey(const IndexContext& indexContext, const VertexContext vertexContext[caps::MaxStreams],
                                   const DrawContext& drawContext);
     // Capture input keys by mesh slot, this frame's and the last frame's, for skipping unchanged captures.
-    std::unordered_map<XXH64_hash_t, XXH64_hash_t> m_captureInputsCurrent;
-    std::unordered_map<XXH64_hash_t, XXH64_hash_t> m_captureInputsPrevious;
+    FrameHashMap<XXH64_hash_t> m_captureInputsCurrent;
+    FrameHashMap<XXH64_hash_t> m_captureInputsPrevious;
+    // rtx.worldSpaceCapture.reuseUnchangedDraws: what the preparation of a captured draw gave, by a key over everything
+    // the preparation reads.
+    struct ReusableDraw {
+      uint32_t frame = 0;
+      XXH64_hash_t captureSlot = kEmptyHash;
+      XXH64_hash_t captureInputs = kEmptyHash;
+      XXH64_hash_t meshKey = kEmptyHash;
+      translator::DrawInputs in;
+      frontends::d3d9::PreparedState prepared;
+      XXH64_hash_t key = kEmptyHash;
+      translator::DrawKeys keys;   // of in
+      bool decideLater = false;    // the last decision was a skip, so the next is expected to be one (D3D9FrontendApp::decideLater)
+      // The game draws in nearly the same order every frame, so the draw that followed this one last time is the likely
+      // next one. Its entry is found without a search, and its data is loaded into the CPU's cache during this draw.
+      // The entries are only read while epoch is m_reuseEpoch. The addresses are only loaded, never read through.
+      struct Successor {
+        ReusableDraw* pDraw = nullptr;
+        uint32_t epoch = 0;
+        const void* pObject = nullptr;
+        const void* pSlot = nullptr;
+        XXH64_hash_t captureSlot = kEmptyHash;
+        XXH64_hash_t meshKey = kEmptyHash;
+      } successor;
+    };
+    // The last draw that was reused in this frame, and the number of times entries were removed.
+    ReusableDraw* m_pLastReused = nullptr;
+    uint32_t m_reuseEpoch = 1;
+    ReusableDraw* findReusableDraw(XXH64_hash_t key);
+    void loadSuccessor(const ReusableDraw& draw) const;
+    void linkReusedDraw(ReusableDraw& draw);
+    // canReuseDraws' options, read again when an option changes.
+    mutable uint64_t m_reuseOptionsGeneration = ~0ull;
+    mutable bool m_reuseOptions = false;
+    // Where the bound vertex shader has a constant, by the shader's code and the name's address. The addresses belong to
+    // options and to m_worldSpaceNames, whose texts change only with the option generation.
+    struct ConstantLookup {
+      uint64_t shader = 0;
+      const std::string* pName = nullptr;
+      uint64_t generation = ~0ull;
+      int32_t index = -1;
+    };
+    std::vector<ConstantLookup> m_constantLookups;
+    // rtx.worldSpaceCapture.reuseResolvedMatrices: the vertex shader registers computeWorldSpaceCapture reads for a shader,
+    // and what it returned for their values and the camera's state.
+    struct CaptureRegisters {
+      uint64_t shader = 0;
+      uint64_t generation = ~0ull;
+      bool usable = false;
+      std::vector<std::pair<uint32_t, uint32_t>> ranges;  // first register and count
+    };
+    struct ResolvedCapture {
+      XXH64_hash_t key = kEmptyHash;
+      XXH64_hash_t cameraVote = kEmptyHash;
+      bool deferSubmission = false;
+      std::vector<std::pair<uint32_t, Vector4>> patches;
+      DxsoConstantMask unhashed = {};
+      Matrix4 placement;
+      std::optional<Matrix4> objectToWorld;
+      ShaderCameraPose drawCamera;
+      ShaderCameraPose transforms;
+    };
+    std::vector<CaptureRegisters> m_captureRegisters;
+    std::vector<ResolvedCapture> m_resolvedCaptures;
+    XXH64_hash_t m_worldSpaceCameraVote = kEmptyHash;  // the entry of m_worldSpaceFrameCameras the last draw counted for
+    uint64_t m_resolvedCaptureHits = 0;
+    uint64_t m_resolvedCaptureMisses = 0;
+    uint64_t m_resolvedCaptureMismatches = 0;
+    XXH64_hash_t captureCameraState() const;
+    XXH64_hash_t resolvedCaptureKey();
+    bool computeWorldSpaceCapture(DrawCallTransforms& transformData, XXH64_hash_t meshKey);
+    const DxsoCtab::Constant* findShaderConstant(const D3D9CommonShader& shader, const std::string& name);
+    const DxsoCtab::Constant* findShaderMatrix(const D3D9CommonShader& shader, const std::string& name);
+    enum class DrawReuse {
+      None,      // Prepared in full
+      Reused,    // Decided from the stored preparation, nothing else to do
+      Decided    // Decided from the stored preparation, but the scene wants the draw, so it is prepared too
+    };
+    fast_unordered_cache<ReusableDraw> m_reusableDraws;
+    uint32_t m_reuseFrame = 2;
+    // The draw being prepared. The key is kEmptyHash when the draw cannot be reused.
+    XXH64_hash_t m_reuseKey = kEmptyHash;
+    // The active draw state's geometry and its futures are empty: a reused draw leaves them so, and the next draw does
+    // not clear them again.
+    bool m_drawGeometryClear = false;
+    ReusableDraw m_reuseDraw;
+    DrawReuse m_drawReuse = DrawReuse::None;
+    bool m_reuseCheck = false;
+    uint32_t m_reuseMismatches = 0;
+    uint64_t m_reuseChecks = 0;
+    bool canReuseDraws() const;
+    XXH64_hash_t reuseKey(const IndexContext& indexContext, const VertexContext vertexContext[caps::MaxStreams],
+                          const DrawContext& drawContext);
+    // Called once the draw's transforms and world-space capture are resolved. True = nothing is left to prepare.
+    bool tryReuseDraw(const IndexContext& indexContext, const VertexContext vertexContext[caps::MaxStreams],
+                      const DrawContext& drawContext, PrepareDrawFlags& flags);
+    void storeReusableDraw(const translator::DrawInputs& in, const frontends::d3d9::PreparedState& prepared);
+    // The second half of observeFrontendInputs. pStored: the preparation of an earlier frame, when this one was not run.
+    void decideFrontendInputs(translator::DrawInputs& in, const VertexContext vertexContext[caps::MaxStreams],
+                              const DrawContext& drawContext, PrepareDrawFlags flags, frontends::d3d9::PreparedState* pStored,
+                              translator::DrawKeys* pKeys = nullptr, bool* pDecideLater = nullptr);
+    // The camera and the fogs that draws were decided with in this frame. A draw with others is not decided later, since
+    // its decision can send them. The worker reads the camera, so it changes only while no decision is open.
+    struct DecidedState {
+      bool valid = false;
+      translator::CameraInputs camera;
+      uint32_t cameraType = 0;
+      std::array<translator::FogRecord, 4> fogs;
+      uint32_t fogCount = 0;
+
+      bool holds(const translator::CameraInputs& other, const translator::FogRecord& fog) const;
+      void note(const translator::CameraInputs& other, const translator::FogRecord& fog, const frontends::d3d9::Decision& decision);
+    } m_decidedState;
     uint32_t m_skippedCaptureMismatches = 0;
+    uint64_t m_lateCaptures = 0;
     // The identity part of the frontend record (ids, versions, range, shaders, declaration, extras; no material).
     void fillFrontendIdentity(translator::DrawInputs& in, const IndexContext& indexContext,
                               const VertexContext vertexContext[caps::MaxStreams], const DrawContext& drawContext,
@@ -1208,6 +1471,16 @@ namespace dxvk {
     // traced image goes into it when the game moves on to another target, so the game's own post effects and copy to the
     // screen carry it.
     Rc<DxvkImage> m_offscreenSceneTarget;
+    // rtx.worldSpaceCapture.singleSceneTarget: the target this frame's scene goes to. Only compared.
+    const DxvkImage* m_frameSceneTarget = nullptr;
+    // rtx.worldSpaceCapture.rayTracedDepthForEffects: the depth buffer of m_frameSceneTarget, only compared, and whether it
+    // holds the ray traced depth already.
+    const DxvkImage* m_frameSceneDepth = nullptr;
+    bool m_effectDepthWritten = false;
+    // Injects the ray traced image and writes its depth before the first effect draw that tests against the scene's depth.
+    void prepareEffectDepth();
+    // Whether the ray traced copy of the current draw takes the vertex color its vertex shader writes.
+    bool takesUnlitVertexColor() const;
     // rtx.worldSpaceCapture.logChangingConstants: what happened around the injection into the offscreen scene target.
     Rc<DxvkImage> m_injectedSceneTarget;
     // [InjectTrace] lines left: draws and copies after an injection into an offscreen scene target.

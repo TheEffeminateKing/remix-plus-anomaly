@@ -1201,13 +1201,25 @@ namespace dxvk {
     // another object that took this one's place, so it neither refits the geometry nor keeps its motion history.
     // The second draw of a frame and the first after an origin shift are not tested.
     AxisAlignedBoundingBox placed;
+    Vector3 placedInView(0.f);
     JumpTest jump;
     if (key.owner != 0) {
       placed = placedBounds(drawCall);
+      if (placed.isValid()) {
+        placedInView = (drawCall.getTransformData().worldToView * Vector4(placed.getCentroid(), 1.f)).xyz();
+      }
       if (found != m_geometry.end() && found->second->frameUpdated != frame && found->second->placed.isValid() &&
           placed.isValid() && sameBits(found->second->placedOrigin, m_origin)) {
         const bool posed = drawCall.getSkinningState().numBones > 0 || drawCall.usesVertexShader;
-        jump = testJump(found->second->placed, placed, posed ? kPosedJump : kRigidJump);
+        const JumpLimits& limits = posed ? kPosedJump : kRigidJump;
+        jump = testJump(found->second->placed, placed, limits);
+        // A small object the player holds, such as a screen in the hand, can move by several times its size per frame
+        // with the camera. It still continues its last draw when it kept its place in the view. The limit is below what
+        // fails the test under a camera that stands still, so that case gives the same answer as before.
+        const float viewMotion = length(placedInView - found->second->placedInView);
+        if (jump.jumped && viewMotion <= limits.slack * jump.extent) {
+          jump.jumped = false;
+        }
         if (jump.jumped) {
           ++m_history.resets;
           ++m_history.jumps;
@@ -1302,6 +1314,7 @@ namespace dxvk {
     if (key.owner != 0) {
       geometry->placed = placed;
       geometry->placedOrigin = m_origin;
+      geometry->placedInView = placedInView;
     }
     if (jumped != nullptr) {
       *jumped = jump.jumped;
@@ -1510,7 +1523,7 @@ namespace dxvk {
     // An option changed (texture tagging lists among them). API instances the scene owns re-resolve their categories,
     // and only those whose categories differ are rebuilt. At most every 15 frames, since some options change while a
     // slider is dragged.
-    const uint64_t optionGeneration = g_rtxOptionResolveGeneration.load(std::memory_order_acquire);
+    const uint64_t optionGeneration = g_rtxOptionDrawGeneration.load(std::memory_order_acquire);
     if (optionGeneration != m_optionGeneration) {
       m_optionGeneration = optionGeneration;
       m_categoryRecheckDue = true;

@@ -168,6 +168,10 @@ namespace dxvk {
     // constants again. A pass that draws with its own state and then restores the frame's state calls it.
     void invalidateGraphicsState();
 
+    // Writes the depth of this frame's ray traced image into a depth buffer of the game, for the effects it still draws
+    // with a depth test. Does nothing in a frame that was not ray traced.
+    void writeRaytracedDepth(const Rc<DxvkImageView>& depthView, VkImageLayout depthLayout);
+
     void bindResourceView(const uint32_t slot, const Rc<DxvkImageView>& imageView, const Rc<DxvkBufferView>& bufferView);
 
     void getDenoiseArgs(NrdArgs& outPrimaryDirectNrdArgs, NrdArgs& outPrimaryIndirectNrdArgs, NrdArgs& outSecondaryNrdArgs);
@@ -363,6 +367,7 @@ namespace dxvk {
     InternalUpscaler m_previousUpscaler = InternalUpscaler::None;
 
     uint32_t m_frameLastInjected = kInvalidFrameIndex;
+    uint32_t m_frameLastRaytraced = kInvalidFrameIndex;
     bool m_captureStateForRTX = true;
 
     Rc<DxvkImage> m_skyProbeImage;

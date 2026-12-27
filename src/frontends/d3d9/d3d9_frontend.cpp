@@ -22,6 +22,7 @@
 #include "d3d9_frontend.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cmath>
@@ -43,6 +44,7 @@
 #include "../../dxvk/rtx_render/rtx_options.h"
 #include "../translator/change_test.h"
 #include "../translator/decal_rank.h"
+#include "../translator/fog_draws.h"
 #include "../translator/frame_batch.h"
 #include "../translator/instance_matcher.h"
 #include "../translator/lifetime.h"
@@ -52,6 +54,8 @@
 #include "d3d9_draw_call.h"
 #include "d3d9_raster_replay.h"
 #include "../../util/log/log.h"
+#include "../../util/thread.h"
+#include "../../util/util_env.h"
 #include "../../util/util_string.h"
 
 namespace dxvk {
@@ -83,6 +87,15 @@ namespace dxvk {
                      "frames, the draws the early change test would skip are prepared in full and compared with what was "
                      "stored, and the repeats of scene-owned objects are prepared in full and compared with the scene's "
                      "copy. Differences are logged as [D3D9v2] preKeyMismatch and [D3D9v2] repeatMismatch. 0 = off.");
+          RTX_OPTION("rtx.d3d9v2", uint32_t, keepUndrawnFrames, 600,
+                     "How many frames an object the game stopped drawing stays in memory, hidden, so that drawing it again "
+                     "needs no new capture and no new acceleration structure. Without it, a game that culls what is off "
+                     "screen has everything that comes into view built again whenever the camera turns, which causes "
+                     "hitches. A hidden object is not ray traced. Objects that moved when they were last drawn, animated "
+                     "objects and objects with replacement lights are not kept, and nothing is kept while video memory is "
+                     "short (rtx.vramBudget). 0 = off.");
+          RTX_OPTION("rtx.d3d9v2", uint32_t, keepUndrawnMaxObjects, 15000,
+                     "The most objects rtx.d3d9v2.keepUndrawnFrames keeps at a time.");
           RTX_OPTION("rtx.d3d9v2", uint32_t, perDrawRenderState, 0,
                      "Compatibility hook for hosts that keep some draws out of the D3D9 frontend's scene: the D3D9 "
                      "render state (1-255) whose bit rtx.d3d9v2.perDrawRenderStateBit marks a draw as per-draw. A "
@@ -234,6 +247,9 @@ namespace dxvk {
               RemixGui::DragFloat("Specular Metal Strength", &D3D9Rtx::WorldSpaceCapture::specularMetalStrengthObject(), 0.01f, 0.f, 1.f);
               RemixGui::InputText("Emissive Map Samplers", &D3D9Rtx::WorldSpaceCapture::emissiveSamplersObject(), ImGuiInputTextFlags_EnterReturnsTrue);
               RemixGui::DragFloat("Emissive Map Intensity", &D3D9Rtx::WorldSpaceCapture::emissiveIntensityObject(), 0.05f, 0.f, 100.f);
+              RemixGui::InputText("Screen Samplers", &D3D9Rtx::WorldSpaceCapture::displaySamplersObject(), ImGuiInputTextFlags_EnterReturnsTrue);
+              RemixGui::InputText("Screen Level Constants", &D3D9Rtx::WorldSpaceCapture::displayLevelConstantsObject(), ImGuiInputTextFlags_EnterReturnsTrue);
+              RemixGui::DragFloat("Screen Intensity", &D3D9Rtx::WorldSpaceCapture::displayIntensityObject(), 0.05f, 0.f, 100.f);
               ImGui::Unindent();
             }
             if (RemixGui::CollapsingHeader("Shader Lights", ImGuiTreeNodeFlags_CollapsingHeader)) {
@@ -337,7 +353,8 @@ namespace dxvk {
           desc.categories = state.getCategoryFlags().raw();
           desc.vertexShader = state.usesVertexShader;
           desc.raytracedRenderTarget = state.isUsingRaytracedRenderTarget;
-          desc.vertexPlacement = state.vertexPlacement;
+          // The world matrix of a draw with shader bones is the placement already.
+          desc.vertexPlacement = state.shaderSkinned ? Matrix4() : state.vertexPlacement;
           desc.otherVertices = state.otherPlaces;
           desc.objectPickingValue = state.drawCallID;
           desc.legacyMaterial = std::make_shared<const LegacyMaterialData>(state.getMaterialData());
@@ -420,8 +437,9 @@ namespace dxvk {
       // ---- CS thread -------------------------------------------------------------------------------------------
 
       struct D3D9Frontend::Impl {
-        // Draws with a skipped capture that did not match the scene's copy (D3D9Frontend::skippedCaptureMismatches).
-        std::atomic<uint32_t> skippedCaptureMismatches { 0 };
+        // Draws with a skipped capture that did not match the scene's copy (D3D9Frontend::takeSkippedCaptureMismatches).
+        dxvk::mutex skippedCaptureMutex;
+        std::vector<uint64_t> skippedCaptureMismatches;   // their DrawCallState::worldSpaceCaptureSlot
 
         struct Object {
           XXH64_hash_t assetHash = 0;   // mesh hash for the hash checker / hash dumps (reportAssetUse)
@@ -464,42 +482,19 @@ namespace dxvk {
         // Objects whose scene entry has a merged pass (SceneInterface::setMergedPass).
         std::unordered_set<uint64_t> mergedPasses;
         // A draw of each fog state, which the backend makes a fog replacement material from (FrameInfo::fog).
-        std::unordered_map<XXH64_hash_t, frontend::DrawMaterialSource> fogDraws;
+        translator::FogDraws<frontend::DrawMaterialSource> fogDraws;
 
-        // A draw of each fog state, for the fog replacement material at the flush. Bounded: a game whose fog changes
-        // every frame refills it from the frame's draws.
+        // A draw of each fog state, for the fog replacement material at the flush.
         void keepFogDraw(const DrawCallState& state) {
           if (state.getFogState().mode == frontend::FogMode::None) {
             return;
           }
           const XXH64_hash_t fogHash = state.getFogState().getHash();
-          if (fogDraws.find(fogHash) != fogDraws.end()) {
-            return;
-          }
-          if (makeRoomForFogDraw()) {
-            fogDraws.emplace(fogHash, materialSource(state));
+          if (!fogDraws.touch(fogHash)) {
+            fogDraws.add(fogHash, materialSource(state));
           }
         }
 
-        // At the bound, the fog draws no scene-owned object uses go. Draws of scene-owned objects are skipped, so nothing
-        // would keep their fog again, while old-path draws keep theirs at their next draw.
-        // Returns false when every kept draw is still in use.
-        bool makeRoomForFogDraw() {
-          constexpr size_t kMaxFogDraws = 256;
-          if (fogDraws.size() < kMaxFogDraws) {
-            return true;
-          }
-          std::unordered_set<XXH64_hash_t> used;
-          for (const auto& [handle, object] : objects) {
-            if (object.fogHash != 0) {
-              used.insert(object.fogHash);
-            }
-          }
-          for (auto it = fogDraws.begin(); it != fogDraws.end();) {
-            it = used.count(it->first) != 0 ? std::next(it) : fogDraws.erase(it);
-          }
-          return fogDraws.size() < kMaxFogDraws;
-        }
         std::shared_ptr<translator::Channel> channel = std::make_shared<translator::Channel>();
         // The D3D9 lights of the last emission, converted for addGameLights.
         std::vector<frontend::FixedFunctionLight> lightScratch;
@@ -511,6 +506,7 @@ namespace dxvk {
         std::vector<frontend::InstanceFeedback> feedbackScratch;
         // The fog states of the last frame's FrameInfo ([D3D9v2] direct fogStates=).
         uint32_t fogStates = 0;
+        std::string lastFog;
 
         // The result of the buildInstance just made for handle.
         frontend::InstanceFeedback buildResult(frontend::SceneInterface& scene, uint64_t handle) {
@@ -548,6 +544,8 @@ namespace dxvk {
           uint64_t unchangedUpdates = 0; // Updates whose description matched the scene's, kept as they were
           uint64_t recreations = 0;      // new objects that took over the motion history of a stale object
           uint64_t hiddenUnseen = 0;     // stale objects hidden in the frame the game stopped drawing them
+          uint64_t keptShown = 0;        // kept objects (rtx.d3d9v2.keepUndrawnFrames) the game drew again
+          uint32_t keptUndrawn = 0;      // objects kept in the last frame
           uint64_t historyResets = 0;    // rebuilds of deforming geometry that lost its previous positions
           uint64_t historyJumps = 0;     // the resets for a draw that did not continue its geometry's last draw
           float refitMotionMax = 0.f;    // the largest move between two draws of deforming geometry that continue it
@@ -794,6 +792,16 @@ namespace dxvk {
           }
         }
 
+        // An object the game draws again. Every path that marks one as drawn calls it: the scene's entry keeps its
+        // visibility through a new description, so an object that was hidden stays invisible until this shows it.
+        void showAgain(frontend::SceneInterface& scene, uint64_t handle, Object& object) {
+          if (object.hiddenUnseen) {
+            scene.setVisible(handle, true);
+            object.hiddenUnseen = false;
+            totals.keptShown += object.releasing ? 0 : 1;
+          }
+        }
+
         // A stale object leaves the frame's scene at once, as the game does not draw it in this frame. The app thread's
         // destroy follows a frame or two later. A new object of this frame that draws the same mesh next to it is taken
         // to be the same object under a new key, so it takes over the stale object's motion history. World-space captured
@@ -802,8 +810,13 @@ namespace dxvk {
         void retireStale(frontend::SceneInterface& scene, uint64_t handle, Object& object, uint32_t frame) {
           object.agedOut = true;
           hideUnseen(scene, handle, object);
+          continueStale(scene, handle, object, frame);
+        }
+
+        // Returns whether a new object of this frame took over the history of the stale object, and so replaces it.
+        bool continueStale(frontend::SceneInterface& scene, uint64_t handle, const Object& object, uint32_t frame) {
           if (object.frameLastSeen + 1 != frame) {
-            return;  // Not drawn in the last frame, so no draw of this frame continues it.
+            return false;  // Not drawn in the last frame, so no draw of this frame continues it.
           }
           const Vector3 centre = (object.objectToWorld * Vector4(object.bounds.getCentroid(), 1.f)).xyz();
           const float maxDistanceSqr = RtxOptions::getUniqueObjectDistanceSqr();
@@ -836,7 +849,22 @@ namespace dxvk {
           if (best != 0 && scene.inheritHistory(best, handle)) {
             totals.recreations++;
             createdThisFrame.erase(std::find(createdThisFrame.begin(), createdThisFrame.end(), best));
+            return true;
           }
+          return false;
+        }
+
+        // rtx.d3d9v2.keepUndrawnFrames: whether a stale object stays in memory, hidden, until it is drawn again. Only
+        // objects that were drawn unchanged for a while, since the others would not match when they come back.
+        static bool keepUndrawn(const Object& object, const translator::UnseenObject& unseen, const translator::LifetimeFrame& lifetime,
+                                uint32_t kept) {
+          constexpr uint32_t kMinDrawnFrames = 3;
+          const uint32_t frames = D3D9V2Options::keepUndrawnFrames();
+          const CategoryFlags categories(object.categories);
+          return frames != 0 && kept < D3D9V2Options::keepUndrawnMaxObjects() && unseen.frameLastSeen + frames > lifetime.currentFrame &&
+            unseen.frameLastSeen >= unseen.frameCreated + kMinDrawnFrames && !unseen.skinned && !unseen.wasMovingWhenLastSeen &&
+            !object.skybox3d && !object.terrain && object.lights == 0 && !lifetime.seenBeforeKeptCut(unseen.frameLastSeen) &&
+            !categories.test(InstanceCategories::ThirdPersonPlayerModel) && !categories.test(InstanceCategories::IgnoreAntiCulling);
         }
 
         // The scene's copy of the object goes, with the lights and graphs of its mesh replacement.
@@ -1098,6 +1126,7 @@ namespace dxvk {
             }
             if (previous != objects.end() && !previous->second.releasing && sameDescription && sameWorld) {
               previous->second.frameLastSeen = scene.frameIndex();
+              showAgain(scene, handle, previous->second);
               previous->second.fogHash = fogHash;
               totals.unchangedUpdates++;
               return;
@@ -1105,7 +1134,7 @@ namespace dxvk {
           }
 
           // A draw whose capture was skipped has no captured vertices, so only the unchanged path above can take it. The
-          // object is dropped for this frame, and the D3D9 side captures every draw again from the next one.
+          // object is dropped for this frame, and the D3D9 side captures the draw again from the next one.
           if (kept.worldSpaceCaptureSkipped) {
             const auto previous = objects.find(handle);
             const SkipMismatch reason = previous == objects.end() || previous->second.releasing ||
@@ -1130,8 +1159,14 @@ namespace dxvk {
                                        kept.getGeometryData().getHashForRule<rules::FullGeometryHash>(), std::dec,
                                        "). First 20 are logged."));
             }
-            skippedCaptureMismatches.fetch_add(1, std::memory_order_relaxed);
             eraseObject(scene, handle);
+            // The draw thread still counts the object as delivered, and an unchanged draw is never sent again, so it is
+            // handed back. The slot is reported after that: a frame that captures again also hands the draw over again.
+            channel->push(handle, translator::Channel::Kind::Retry);
+            {
+              std::lock_guard<dxvk::mutex> lock(skippedCaptureMutex);
+              skippedCaptureMismatches.push_back(kept.worldSpaceCaptureSlot);
+            }
             return;
           }
 
@@ -1220,8 +1255,8 @@ namespace dxvk {
           // The instance's object-picking value stays the same in every frame, and the scene registers it every frame,
           // so it is never a stale draw ID.
           desc.objectPickingValue = pickingValue(handle);
-          if (object.fogHash != 0 && fogDraws.find(object.fogHash) == fogDraws.end() && makeRoomForFogDraw()) {
-            fogDraws.emplace(object.fogHash, materialSource(kept));
+          if (object.fogHash != 0 && !fogDraws.touch(object.fogHash)) {
+            fogDraws.add(object.fogHash, materialSource(kept));
           }
           // Built now: the scene owns the object from this draw on. The scene's record points at the description's
           // geometry, not at the D3D9 or staging buffers the draw was made from.
@@ -1251,6 +1286,7 @@ namespace dxvk {
               object.frameMoved = sameMatrix(previous->second.objectToWorld, object.objectToWorld)
                 ? previous->second.frameMoved
                 : frame;
+              showAgain(scene, handle, previous->second);
               totals.updated++;
             } else {
               totals.accepted++;
@@ -1486,11 +1522,7 @@ namespace dxvk {
             }
             Object& object = found->second;
             object.frameLastSeen = frame;
-            if (object.hiddenUnseen) {
-              // Drawn again before the app thread's destroy: shown until then.
-              sceneInterface.setVisible(handle, true);
-              object.hiddenUnseen = false;
-            }
+            showAgain(sceneInterface, handle, object);
             // The mesh hashes a per-frame draw reports.
             sceneInterface.reportAssetUse(frontend::AssetUse::Mesh, object.assetHash);
             if (object.legacyHash0 != 0) {
@@ -1519,13 +1551,17 @@ namespace dxvk {
           frontend::FrameInfo frameInfo;
           frameInfo.fog.reserve(batch.fogOrder.size());
           fogStates = uint32_t(batch.fogOrder.size());
+          if (D3D9V2Options::log() && !batch.fogOrder.empty()) {
+            const translator::FogRecord& fog = batch.fogOrder.back();
+            lastFog = str::format("(mode ", fog.mode, " end ", fog.end, " scale ", fog.scale, " color ", fog.color.x, " ", fog.color.y, " ", fog.color.z, ")");
+          }
           for (const translator::FogRecord& fog : batch.fogOrder) {
             frontend::FogDesc& desc = frameInfo.fog.emplace_back(fogDesc(fog));
-            const auto draw = fogDraws.find(fog.hash());
-            if (draw != fogDraws.end()) {
-              desc.draw = draw->second;
+            if (const frontend::DrawMaterialSource* draw = fogDraws.find(fog.hash())) {
+              desc.draw = *draw;
             }
           }
+          fogDraws.endFrame();
 
           // 3D-skybox objects follow the main camera, so they are reprojected every frame.
           const frontend::CameraQuery mainCamera = sceneInterface.camera(frontend::CameraView::Main);
@@ -1561,6 +1597,8 @@ namespace dxvk {
             sceneInterface.camera(frontend::CameraView::Main), sceneInterface,
             objects.size() >= RtxOptions::AntiCulling::Object::numObjectsToKeep());
           lifetime.currentFrame = frame;
+          uint32_t keptUndrawn = 0;
+          const bool memoryShort = sceneInterface.videoMemoryShort();
           for (auto& [handle, object] : objects) {
             if (object.frameLastSeen == frame) {
               continue;
@@ -1585,9 +1623,18 @@ namespace dxvk {
             if (!translator::LifetimePolicy::isStale(unseen, lifetime) || translator::LifetimePolicy::keepUnseen(unseen, lifetime)) {
               continue;
             }
+            if (!memoryShort && keepUndrawn(object, unseen, lifetime, keptUndrawn)) {
+              const bool replaced = continueStale(sceneInterface, handle, object, frame);
+              hideUnseen(sceneInterface, handle, object);
+              if (!replaced) {
+                ++keptUndrawn;
+                continue;
+              }
+            }
             requestRelease(handle, object, ReleaseReason::Aged);
             retireStale(sceneInterface, handle, object, frame);
           }
+          totals.keptUndrawn = keptUndrawn;
           createdThisFrame.clear();
           const frontend::HistoryStats history = sceneInterface.takeHistoryStats();
           totals.historyResets += history.resets;
@@ -1600,8 +1647,10 @@ namespace dxvk {
           }
 
           if (D3D9V2Options::log() && ++logFrames >= kLogIntervalFrames) {
+            std::unordered_set<XXH64_hash_t> objectFogs;
             uint32_t releasing = 0, replaced = 0, lights = 0;
             for (const auto& [handle, object] : objects) {
+              objectFogs.insert(object.fogHash);
               releasing += object.releasing ? 1 : 0;
               replaced += object.replaced ? 1 : 0;
               lights += object.lights;
@@ -1631,12 +1680,12 @@ namespace dxvk {
               totals.skippedDropped[uint32_t(SkipMismatch::NoObject)], " description ",
               totals.skippedDropped[uint32_t(SkipMismatch::Description)], " world ",
               totals.skippedDropped[uint32_t(SkipMismatch::World)], ")",
-              " hiddenUnseen=", totals.hiddenUnseen, " historyResets=", totals.historyResets, " (jumps ", totals.historyJumps, ") refitMotionMax=", totals.refitMotionMax,
+              " hiddenUnseen=", totals.hiddenUnseen, " keptUndrawn=", totals.keptUndrawn, " keptShown=", totals.keptShown, " historyResets=", totals.historyResets, " (jumps ", totals.historyJumps, ") refitMotionMax=", totals.refitMotionMax,
               " topologyRebuilds=", totals.topologyRebuilds, " otherVertices=", totals.otherVertices,
               " mergedPasses=", totals.mergedPasses,
               " rasterMisses=", totals.rasterMisses, " skyboxMoves=", totals.skyboxMoves, " skyboxRetries=", totals.skyboxRetries,
               " terrain: bakes=", totals.terrainBakes, " misses=", totals.terrainMisses, " rejectedBakes=", totals.rejectedBakes,
-              " rematerials=", totals.terrainRematerials, " channelPasses=", totals.terrainChannelPasses, " fogStates=", fogStates,
+              " rematerials=", totals.terrainRematerials, " channelPasses=", totals.terrainChannelPasses, " fogStates=", fogStates, " fogDraws=", fogDraws.size(), " objectFogs=", objectFogs.size(), " lastFog=", lastFog,
               " | perDraw: draws=", totals.perDraws, " drops=", totals.perDrawDrops, " viewModel=", totals.perDrawViewModel,
               " frames=", totals.perDrawFrames, " lastFrame=", perDraws.lastFlush ? 1 : 0, " fovMainWith=", totals.fovMainWith,
               " fovMainWithout=", totals.fovMainWithout, " fovViewModelWith=", totals.fovViewModelWith,
@@ -1654,8 +1703,9 @@ namespace dxvk {
         : m_impl(std::make_shared<Impl>()) {
       }
 
-      uint32_t D3D9Frontend::skippedCaptureMismatches() const {
-        return m_impl->skippedCaptureMismatches.load(std::memory_order_relaxed);
+      std::vector<uint64_t> D3D9Frontend::takeSkippedCaptureMismatches() {
+        std::lock_guard<dxvk::mutex> lock(m_impl->skippedCaptureMutex);
+        return std::exchange(m_impl->skippedCaptureMismatches, {});
       }
 
       void D3D9Frontend::commit(RtxContext* ctx, const DrawParameters& params, DrawCallState& drawCallState,
@@ -1736,6 +1786,103 @@ namespace dxvk {
       }
 
       // ---- app thread ------------------------------------------------------------------------------------------
+
+      // One worker thread that decides draws in the order they were added. One thread adds and waits.
+      class DecisionQueue {
+      public:
+        struct Entry {
+          const translator::DrawInputs* pInputs = nullptr;
+          const translator::CameraInputs* pCamera = nullptr;
+          const PreparedState* pPrepared = nullptr;
+          translator::DrawKeys* pKeys = nullptr;
+          bool* pDefer = nullptr;
+        };
+
+        template<typename Function>
+        void start(Function&& decideEntry) {
+          m_thread = dxvk::thread([this, decideEntry = std::forward<Function>(decideEntry)]() {
+            env::setThreadName("rtx-draw-decisions");
+            uint32_t next = 0;
+            while (waitForWork(next)) {
+              decideEntry(m_entries[next % kEntries]);
+              ++next;
+              m_done.store(next, std::memory_order_release);
+            }
+          });
+        }
+
+        bool started() const {
+          return m_thread.joinable();
+        }
+
+        ~DecisionQueue() {
+          if (started()) {
+            finish();
+            m_stop.store(true);
+            wake();
+            m_thread.join();
+          }
+        }
+
+        void add(const Entry& entry) {
+          if (m_added - m_done.load(std::memory_order_acquire) >= kEntries) {
+            finish();
+          }
+          m_entries[m_added % kEntries] = entry;
+          m_published.store(++m_added, std::memory_order_seq_cst);
+          if (m_sleeping.load(std::memory_order_seq_cst) && m_sleeping.exchange(false)) {
+            wake();
+          }
+        }
+
+        void finish() const {
+          uint32_t spins = 0;
+          while (m_done.load(std::memory_order_acquire) != m_added) {
+            if (++spins < 20000) {
+              _mm_pause();
+            } else {
+              dxvk::this_thread::yield();
+            }
+          }
+        }
+
+      private:
+        static constexpr uint32_t kEntries = 1024;
+
+        // False when the thread has to end.
+        bool waitForWork(uint32_t next) {
+          // Within a frame the next draw follows in microseconds, less than waking a thread takes.
+          for (uint32_t spins = 0; spins < 4000; ++spins) {
+            if (m_published.load(std::memory_order_acquire) != next) {
+              return true;
+            }
+            _mm_pause();
+          }
+          std::unique_lock<dxvk::mutex> lock(m_mutex);
+          m_condition.wait(lock, [&] {
+            // Set before every look: add clears it, also when its call comes too late for the sleep it was meant for.
+            m_sleeping.store(true, std::memory_order_seq_cst);
+            return m_published.load(std::memory_order_seq_cst) != next || m_stop.load();
+          });
+          m_sleeping.store(false, std::memory_order_seq_cst);
+          return m_published.load(std::memory_order_acquire) != next;
+        }
+
+        void wake() {
+          { std::unique_lock<dxvk::mutex> lock(m_mutex); }
+          m_condition.notify_one();
+        }
+
+        std::array<Entry, kEntries> m_entries;
+        uint32_t m_added = 0;
+        alignas(64) std::atomic<uint32_t> m_published { 0 };
+        std::atomic<bool> m_sleeping { false };
+        std::atomic<bool> m_stop { false };
+        alignas(64) std::atomic<uint32_t> m_done { 0 };
+        dxvk::mutex m_mutex;
+        dxvk::condition_variable m_condition;
+        dxvk::thread m_thread;
+      };
 
       struct D3D9FrontendApp::Impl {
         // Statistics (rtx.d3d9v2.log): per object key, the draws of that key in draw order.
@@ -1840,6 +1987,7 @@ namespace dxvk {
           // early keys.
           translator::ChangeRecord change;
           uint64_t handle = 0;
+          XXH64_hash_t identity = 0;      // translator::DrawKeys::identity of the last draw
           uint32_t lastFrame = 0;
           uint32_t backoffUntil = 0;
           uint32_t rejects = 0;
@@ -1865,20 +2013,20 @@ namespace dxvk {
           translator::DrawInputs last;
           PreparedState prepared;
         };
-        std::unordered_map<XXH64_hash_t, Object> objects;       // by object key + slot (InstanceMatcher)
+        fast_unordered_cache<Object> objects;       // by object key + slot (InstanceMatcher)
         SkyMode lastSkyMode = SkyMode::SkyboxRasterization;
         std::unordered_map<uint64_t, XXH64_hash_t> byHandle;    // direct objects
         translator::InstanceMatcher matcher;
         // This frame's draws (frameDrawKey) to the object of the first one, by inputs and by pre-key.
-        std::unordered_map<XXH64_hash_t, XXH64_hash_t> frameDraws;
-        std::unordered_map<XXH64_hash_t, XXH64_hash_t> framePreKeys;
+        FrameHashMap<XXH64_hash_t> frameDraws;
+        FrameHashMap<XXH64_hash_t> framePreKeys;
         // This frame's draws by pass key (frameDrawKey of passInputsOf) to the object of the first one, and whether a
         // later pass was merged into it.
         struct FramePass {
           XXH64_hash_t object = 0;
           bool merged = false;
         };
-        std::unordered_map<XXH64_hash_t, FramePass> framePasses;
+        FrameHashMap<FramePass> framePasses;
         // Skinned objects by material and primitive type (skinClassOf), and this frame's new skinned objects waiting to
         // take over an undrawn one: the waiting draw's object key and the undrawn object's.
         std::unordered_map<XXH64_hash_t, std::vector<XXH64_hash_t>> skinnedByClass;
@@ -2396,18 +2544,31 @@ namespace dxvk {
 
         // A draw's inputs with the per-draw path's material identity, the legacy material hash and the categories.
         static XXH64_hash_t passInputsOf(const translator::DrawInputs& in, const PreparedState& prepared) {
+          return in.passKey(passMaterialOf(prepared));
+        }
+        static XXH64_hash_t passMaterialOf(const PreparedState& prepared) {
           const uint64_t passMaterial[2] = { prepared.legacyMaterialHash, prepared.categories };
-          return in.passKey(XXH3_64bits(passMaterial, sizeof(passMaterial)));
+          return XXH3_64bits(passMaterial, sizeof(passMaterial));
         }
 
         // The key of one draw in this frame, from its object and inputs (decide) or its pre-key (earlyCheck), and the
         // camera it is drawn with.
-        static XXH64_hash_t frameDrawKey(XXH64_hash_t object, XXH64_hash_t inputs, const translator::CameraInputs& camera) {
-          const XXH64_hash_t parts[2] = { object, inputs };
-          XXH64_hash_t h = XXH3_64bits(parts, sizeof(parts));
-          h = XXH3_64bits_withSeed(&camera.worldToView, sizeof(Matrix4), h);
-          return XXH3_64bits_withSeed(&camera.viewToProjection, sizeof(Matrix4), h);
+        XXH64_hash_t frameDrawKey(XXH64_hash_t object, XXH64_hash_t inputs, const translator::CameraInputs& camera) {
+          // Nearly all draws of a frame have one camera, so its hash is kept from the last draw.
+          if (!frameKeyCameraKnown || std::memcmp(&frameKeyView, &camera.worldToView, sizeof(Matrix4)) != 0 ||
+              std::memcmp(&frameKeyProjection, &camera.viewToProjection, sizeof(Matrix4)) != 0) {
+            frameKeyCameraKnown = true;
+            frameKeyView = camera.worldToView;
+            frameKeyProjection = camera.viewToProjection;
+            frameKeyCamera = XXH3_64bits_withSeed(&frameKeyProjection, sizeof(Matrix4), XXH3_64bits(&frameKeyView, sizeof(Matrix4)));
+          }
+          const XXH64_hash_t parts[3] = { object, inputs, frameKeyCamera };
+          return XXH3_64bits(parts, sizeof(parts));
         }
+        Matrix4 frameKeyView;
+        Matrix4 frameKeyProjection;
+        XXH64_hash_t frameKeyCamera = 0;
+        bool frameKeyCameraKnown = false;
 
         // A repeated draw of an object already drawn this frame. A scene-owned object is not drawn again (a raster
         // service still replays the draw), and the per-draw path merges the draw of any other object into its instance.
@@ -2591,8 +2752,12 @@ namespace dxvk {
           return rebased;
         }
 
+        // Fog states a captured draw was sent for lately.
+        std::unordered_set<XXH64_hash_t> sentFogs;
+        uint32_t sentFogsFrame = 0;
+
         Decision decide(const translator::DrawInputs& drawn, const translator::CameraInputs& camera, const PreparedState* prepared,
-                        const translator::PlaceList& places) {
+                        const translator::PlaceList& places, translator::DrawKeys* pKeys, bool later = false) {
           Decision decision;
           // The frontend's camera, sent at the first draw of each camera type in the frame.
           const translator::CameraClass cameraClass = classifyCamera(camera, decision);
@@ -2614,10 +2779,14 @@ namespace dxvk {
           const translator::DrawInputs& in = skinInFrameWorld(drawn, camera, skinningReference, rebased);
 
           // An early check looked this draw up already (the occurrence index is counted once).
-          const XXH64_hash_t objectKey = in.identityKey();
-          XXH64_hash_t inputs = in.inputsKey(true, true);
-          XXH64_hash_t inputsNoWorld = in.inputsKey(true, false);
-          XXH64_hash_t passInputs = prepared != nullptr ? passInputsOf(in, *prepared) : 0;
+          // The keys of a skinned draw also depend on the camera.
+          translator::DrawKeys ownKeys;
+          translator::DrawKeys& keys = pKeys != nullptr && !skinned ? *pKeys : ownKeys;
+          keys.refresh(in, prepared != nullptr ? passMaterialOf(*prepared) : 0);
+          const XXH64_hash_t objectKey = keys.identity;
+          XXH64_hash_t inputs = keys.inputs;
+          XXH64_hash_t inputsNoWorld = keys.inputsNoWorld;
+          XXH64_hash_t passInputs = prepared != nullptr ? keys.passInputs : 0;
           Vector3 position = in.anchor;
           // A pre-combined draw's world matrix holds world-view, which the CS thread turns into a world matrix with the
           // reference camera. A view-locked object keeps its world-view while the camera moves, so the reference camera
@@ -2643,20 +2812,24 @@ namespace dxvk {
           // identity holds the legacy material hash, not that state (mergedPass).
           XXH64_hash_t drawKey = 0;
           XXH64_hash_t passKey = 0;
-          if (in.versioned()) {
+          if (keys.versioned) {
             // The content key holds no material, so a pass with other blend state, which has another coarse key, is found.
             const XXH64_hash_t content = in.usesCoarseKey() ? in.contentKey() : 0;
             const XXH64_hash_t rangeKey = !in.usesCoarseKey() ? objectKey
                                         : content != 0 ? XXH3_64bits_withSeed(&in.vsBytecode, sizeof(in.vsBytecode), content)
                                         : in.objectKey();
             drawKey = frameDrawKey(rangeKey, inputs, camera);
+            frameDraws.prefetch(drawKey);
+            if (prepared != nullptr) {
+              passKey = frameDrawKey(rangeKey, passInputs, camera);
+              framePasses.prefetch(passKey);
+            }
             const auto first = frameDraws.find(drawKey);
             if (first != frameDraws.end()) {
               pending = Pending();
               return duplicate(first->second, decision);
             }
             if (prepared != nullptr) {
-              passKey = frameDrawKey(rangeKey, passInputs, camera);
               const auto firstPass = framePasses.find(passKey);
               if (firstPass != framePasses.end()) {
                 pending = Pending();
@@ -2668,7 +2841,7 @@ namespace dxvk {
           XXH64_hash_t key = pending.key;
           SlotQuery slotMatch = slotQuery(in);
           if (!early) {
-            key = lookupNearest(objectKey, skinned ? in.skinPosition : position, in.contentSignature(), slotMatch);
+            key = lookupNearest(objectKey, skinned ? in.skinPosition : position, keys.signature, slotMatch);
           }
           if (drawKey != 0) {
             frameDraws.emplace(drawKey, key);
@@ -2680,11 +2853,14 @@ namespace dxvk {
             framePreKeys.emplace(frameDrawKey(pending.early.preKey, 0, camera), key);
           }
           Object& object = objects[key];
+          object.identity = objectKey;
+          decision.pObjectAddress = &object;
+          decision.pSlotAddress = slotMatch.pSlotAddress;
           if (!object.change.hasLast && !resetCandidates.empty() && !in.usesCoarseKey()) {
             takeOverAfterReset(object, key, in);
           }
           if (!in.usesCoarseKey()) {
-            object.resetSignature = in.resetSignature();
+            object.resetSignature = keys.resetSignature;
           }
           const bool fresh = !object.change.hasLast;
 
@@ -2717,7 +2893,7 @@ namespace dxvk {
           translator::ChangeInputs change;
           change.inputs = inputs;
           change.inputsNoWorld = inputsNoWorld;
-          change.comparable = in.versioned() && !(in.flags & translator::DrawInputs::kVertexTextures);
+          change.comparable = keys.versioned && !(in.flags & translator::DrawInputs::kVertexTextures);
           // A move would send a pre-combined draw's world-view to setTransform, so such a change is an Update.
           change.preCombined = camera.preCombined;
           change.skinned = skinned;
@@ -2730,6 +2906,18 @@ namespace dxvk {
             derived.terrainBaking = frontend::terrainBakeActive();
             derived.freeCamera = frontend::freeCameraEnabled();
             derived.fog = prepared->fog.mode != 0 ? prepared->fog.hash() : 0;
+            // The scene's copy is the same under any fog, and the flush needs one draw of each fog state (fogDraws). A
+            // captured draw whose fog states follow whichever draw came before it would be sent in every frame for this.
+            if ((in.flags & translator::DrawInputs::kVertexCapture) && !fresh && derived.fog != object.change.derivedFog) {
+              constexpr uint32_t kFogRefreshFrames = 120;
+              if (frame >= sentFogsFrame + kFogRefreshFrames) {
+                sentFogsFrame = frame;
+                sentFogs.clear();
+              }
+              if (derived.fog == 0 || !sentFogs.insert(derived.fog).second) {
+                derived.fog = object.change.derivedFog;
+              }
+            }
           }
           const translator::ChangeVerdict verdict =
             translator::ChangeTest::test(object.change, change, prepared != nullptr ? &derived : nullptr, reprepareEpoch);
@@ -2765,7 +2953,7 @@ namespace dxvk {
 
           // Changing draws (rewritten or dynamic buffers, fixed-function skinning, user-pointer data, vertex capture) are
           // handed over too and updated in place when they change.
-          const bool eligible = (in.versioned() || (in.flags & translator::DrawInputs::kUserPointer)) && !noReference;
+          const bool eligible = (keys.versioned || (in.flags & translator::DrawInputs::kUserPointer)) && !noReference;
 
           const bool logSkinned = (in.flags & translator::DrawInputs::kSkinned) && fresh && D3D9V2Options::log();
           std::string skinSearchDetail;
@@ -2851,6 +3039,13 @@ namespace dxvk {
               // Changed but still eligible: described and built again in place under the same handle (the CS thread
               // hands it back itself if the scene no longer takes it).
               decision.skip = false;
+              if (later) {
+                // The draw is gone already. An epoch the scene's copy was not described in makes the next draw an update.
+                object.change.reprepareEpoch = reprepareEpoch - 1;
+                batch->seen.push_back(object.handle);
+                noteSortOrder(object, categories, false);
+                return decision;
+              }
               decision.mode = CommitMode::Update;
               decision.handle = object.handle;
               object.change.reprepareEpoch = reprepareEpoch;
@@ -2877,6 +3072,11 @@ namespace dxvk {
             const bool sceneEligible = eligible && prepared != nullptr && acceptedCamera(decision.cameraType);
             if ((!sceneEligible || frame < object.backoffUntil) && prepared != nullptr && D3D9V2Options::log()) {
               countNotEligible(eligible, sceneEligible && frame < object.backoffUntil, decision.cameraType);
+            }
+            if (sceneEligible && frame >= object.backoffUntil && later) {
+              // Handed over at its next draw, since this one is gone already.
+              decision.skip = false;
+              return decision;
             }
             if (sceneEligible && frame >= object.backoffUntil) {
               object.state = State::Direct;
@@ -2913,7 +3113,15 @@ namespace dxvk {
           return taken;
         }
 
+        // Whether this frame's reused draws may be decided later. Not in a frame in which the scene's copies change for
+        // another reason than the draws themselves, since those are described again at their next draw.
+        bool decideLaterAllowed = false;
+        // The identity keys (DrawKeys::identity) of the objects whose next draw cannot be decided later.
+        FrameHashMap<bool> decideNow;
+
         void applyResults() {
+          decideLaterAllowed = channel != nullptr;
+          decideNow.clear();
           if (channel == nullptr) {
             return;
           }
@@ -2921,6 +3129,7 @@ namespace dxvk {
           {
             std::lock_guard<std::mutex> lock(channel->mutex);
             results.swap(channel->results);
+            decideLaterAllowed = !channel->reprepare;
             if (channel->reprepare) {
               channel->reprepare = false;
               ++reprepareEpoch;
@@ -2937,6 +3146,12 @@ namespace dxvk {
               continue;
             }
             Object& o = object->second;
+            // An object the scene gave back is missing until its next draw hands it over again, which cannot wait a frame.
+            // Most of them are no longer drawn.
+            if ((result.kind == translator::Channel::Kind::Released || result.kind == translator::Channel::Kind::Retry) &&
+                o.lastFrame + 1 >= frame) {
+              decideNow.emplace(o.identity, true);
+            }
             if (result.kind == translator::Channel::Kind::DecalParts) {
               // Its rank is sent again at its next draw, with the new number of ranks reserved.
               o.decalParts = result.count;
@@ -3023,6 +3238,26 @@ namespace dxvk {
             }
           }
         }
+
+        bool decideLater(const translator::DrawInputs& inputs, const translator::CameraInputs& camera, const PreparedState& prepared,
+                         translator::DrawKeys* pKeys, bool& defer) {
+          if (!decideLaterAllowed || !resetCandidates.empty() || pKeys == nullptr || !pKeys->valid ||
+              decideNow.count(pKeys->identity) != 0) {
+            return false;
+          }
+          if (!decisions.started()) {
+            decisions.start([this](const DecisionQueue::Entry& entry) {
+              if (!decide(*entry.pInputs, *entry.pCamera, entry.pPrepared, translator::PlaceList(), entry.pKeys, true).skip) {
+                *entry.pDefer = false;
+              }
+            });
+          }
+          decisions.add({ &inputs, &camera, &prepared, pKeys, &defer });
+          return true;
+        }
+
+        // Last, so that it ends before anything its thread uses.
+        DecisionQueue decisions;
       };
 
       D3D9FrontendApp::D3D9FrontendApp()
@@ -3038,12 +3273,26 @@ namespace dxvk {
       }
 
       Decision D3D9FrontendApp::decide(const translator::DrawInputs& inputs, const translator::CameraInputs& camera, const PreparedState* prepared,
-                                       const translator::PlaceList& places) {
+                                       const translator::PlaceList& places, translator::DrawKeys* pKeys) {
         if (D3D9V2Options::log()) {
+          finishDecisions();
           m_impl->wasActive = true;
           m_impl->observe(inputs);
         }
-        return m_impl->decide(inputs, camera, prepared, places);
+        finishDecisions();
+        return m_impl->decide(inputs, camera, prepared, places, pKeys);
+      }
+
+      bool D3D9FrontendApp::decideLater(const translator::DrawInputs& inputs, const translator::CameraInputs& camera,
+                                        const PreparedState& prepared, translator::DrawKeys* pKeys, bool& defer) {
+        if (D3D9V2Options::log() || D3D9V2Options::earlyChangeTestSelfCheckFrames() != 0) {
+          return false;
+        }
+        return m_impl->decideLater(inputs, camera, prepared, pKeys, defer);
+      }
+
+      void D3D9FrontendApp::finishDecisions() const {
+        m_impl->decisions.finish();
       }
 
       bool D3D9FrontendApp::statsActive() const {
@@ -3052,6 +3301,7 @@ namespace dxvk {
 
       bool D3D9FrontendApp::earlyCheck(const translator::DrawInputs& identity, const translator::EarlyKey& key, translator::CameraInputs camera,
                                        const SkyDetectInputs& sky, Decision& decision, PreparedState& stored) {
+        finishDecisions();
         return m_impl->earlyCheck(identity, key, camera, sky, decision, stored, D3D9V2Options::log());
       }
 
@@ -3068,6 +3318,7 @@ namespace dxvk {
       }
 
       Decision D3D9FrontendApp::perDraw(const translator::FogRecord& fog) {
+        finishDecisions();
         m_impl->noteFog(fog);
         Decision decision;
         decision.skip = false;
@@ -3076,20 +3327,24 @@ namespace dxvk {
       }
 
       std::shared_ptr<translator::FrameBatch> D3D9FrontendApp::takeFrameBatch() {
+        finishDecisions();
         return m_impl->takeBatch();
       }
 
       void D3D9FrontendApp::keepAlive(uint64_t handle) {
+        finishDecisions();
         if (handle != 0 && m_impl->byHandle.count(handle)) {
           m_impl->batch->seen.push_back(handle);
         }
       }
 
       void D3D9FrontendApp::onDeviceReset() {
+        finishDecisions();
         m_impl->onDeviceReset();
       }
 
       void D3D9FrontendApp::endFrame() {
+        finishDecisions();
         m_impl->endFrame();
         if (!D3D9V2Options::log()) {
           // Switched off: forget the statistics, so switching on again starts clean.

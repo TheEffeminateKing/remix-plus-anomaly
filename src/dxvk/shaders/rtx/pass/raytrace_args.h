@@ -151,6 +151,8 @@ struct ShadowTerminatorArgs
 // Opaque surfaces at indirect and cache update hits are shaded from the albedo, opacity and emission textures only
 // (resolveSimplifySecondaryHit).
 #define SECONDARY_RAY_FLAG_SIMPLE_SHADING (1u << 1)
+// Indirect rays that reach the sky read the fog's colour from a table (rtx.ptPerformance.indirectSkyHazeTable).
+#define SECONDARY_RAY_FLAG_SKY_HAZE_TABLE (1u << 4)
 
 // Constant buffer
 struct RaytraceArgs {
@@ -633,6 +635,10 @@ struct RaytraceArgs {
   // Mean linear scale of the view-model correction applied this frame (1 without view models), for distances
   // authored at the original size, such as subsurface radii.
   float viewModelDistanceScale;
+
+  // rtx.ptPerformance.indirectAlphaCoverage. Below 1, the surfaces SECONDARY_RAY_FLAG_ALPHA_AS_OPAQUE makes solid block a
+  // secondary shadow ray with this probability, and stay alpha-tested for the indirect rays.
+  float secondaryAlphaCoverage;
 
   // NOTE: Add structs to the top section of RaytraceArgs, not the bottom.
   // NOTE: bool does not work in debug builds, use uint instead.

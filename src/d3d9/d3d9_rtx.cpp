@@ -9,6 +9,7 @@
 #include "d3d9_buffer.h"
 
 #include "d3d9_rtx.h"
+#include "../dxvk/rtx_render/rtx_fork_particle_volumes.h"
 #include "d3d9_device.h"
 #include "d3d9_swapchain.h"
 
@@ -324,19 +325,19 @@ namespace dxvk {
     const uint32_t selector = captureTexcoordSelector();
     if (selector != 0) { seed = XXH3_64bits_withSeed(&selector, sizeof(selector), seed); }
     const uint32_t count = std::min<uint32_t>(registerCount, caps::MaxFloatConstantsVS);
-    std::array<Vector4, caps::MaxFloatConstantsVS> registers;
-    std::memcpy(registers.data(), &constants.fConsts[0], count * sizeof(Vector4));
-    for (const auto& [reg, value] : m_worldSpaceDraw.stableRegisters) {
-      if (reg < count) {
-        registers[reg] = value;
-      }
-    }
+    // Only the registers that count are hashed, after the mask that names them.
     // A patched register holds identity or the object's transform, which is recomputed from the camera each frame and
     // differs in its last bits while the object stays still. The rounded placement stands in for it, so the hash
     // changes only when the object moves.
+    DxsoConstantMask used;
+    for (uint32_t word = 0; word < used.size(); ++word) {
+      const uint32_t first = word * 64;
+      const uint64_t inRange = count >= first + 64 ? ~uint64_t(0) : count > first ? (uint64_t(1) << (count - first)) - 1 : 0;
+      used[word] = inRange & (pKept != nullptr ? (*pKept)[word] : ~uint64_t(0)) & ~m_worldSpaceDraw.unhashed[word];
+    }
     for (const auto& [reg, value] : m_worldSpaceDraw.patches) {
       if (reg < count) {
-        registers[reg] = Vector4(0.f);
+        used[reg / 64] &= ~(uint64_t(1) << (reg % 64));
       }
     }
     seed = XXH3_64bits_withSeed(&m_worldSpaceDraw.placement, sizeof(m_worldSpaceDraw.placement), seed);
@@ -345,19 +346,25 @@ namespace dxvk {
       const Matrix4 eye = snapTransform(Matrix4(m_worldSpaceDraw.eye));
       seed = XXH3_64bits_withSeed(&eye, sizeof(eye), seed);
     }
-    for (const uint32_t reg : m_worldSpaceDraw.unhashed) {
-      if (reg < count) {
-        registers[reg] = Vector4(0.f);
-      }
-    }
-    if (pKept != nullptr) {
-      for (uint32_t reg = 0; reg < count; reg++) {
-        if (((*pKept)[reg / 64] & (uint64_t(1) << (reg % 64))) == 0) {
-          registers[reg] = Vector4(0.f);
+    // Kept between calls, as clearing it for every draw costs more than the hash.
+    static thread_local std::array<Vector4, caps::MaxFloatConstantsVS> registers;
+    uint32_t hashed = 0;
+    for (uint32_t word = 0; word < used.size(); ++word) {
+      for (uint64_t bits = used[word]; bits != 0; bits &= bits - 1) {
+        unsigned long bit = 0;
+        _BitScanForward64(&bit, bits);
+        const uint32_t reg = word * 64 + bit;
+        registers[hashed] = constants.fConsts[reg];
+        for (const auto& [stableReg, value] : m_worldSpaceDraw.stableRegisters) {
+          if (stableReg == reg) {
+            registers[hashed] = value;
+          }
         }
+        ++hashed;
       }
     }
-    return XXH3_64bits_withSeed(registers.data(), count * sizeof(Vector4), seed);
+    seed = XXH3_64bits_withSeed(used.data(), sizeof(used), seed);
+    return XXH3_64bits_withSeed(registers.data(), hashed * sizeof(Vector4), seed);
   }
 
   bool D3D9Rtx::capturedConstantMask(DxsoConstantMask& mask) const {
@@ -376,6 +383,7 @@ namespace dxvk {
     if (capturesOutputNormal(pShader) && pShader->GetCapturedNormal(normalUsage, normalUsageIndex)) {
       outputs.addOutput(normalUsage, normalUsageIndex, mask);
     }
+    // A color taken by takesUnlitVertexColor depends on no constant.
     if (d3d9State().pixelShader == nullptr || WorldSpaceCapture::captureVertexColor() || WorldSpaceCapture::recoverLitMaterials()) {
       outputs.addOutput(DxsoUsage::Color, 0, mask);
     }
@@ -585,8 +593,8 @@ namespace dxvk {
           hashed[reg] = false;
         }
       }
-      for (const uint32_t reg : m_worldSpaceDraw.unhashed) {
-        if (reg < registerCount) {
+      for (uint32_t reg = 0; reg < registerCount && reg < caps::MaxFloatConstantsVS; ++reg) {
+        if (((m_worldSpaceDraw.unhashed[reg / 64] >> (reg % 64)) & 1u) != 0) {
           hashed[reg] = false;
         }
       }
@@ -986,65 +994,262 @@ namespace dxvk {
     return true;
   }
 
+  const DxsoCtab::Constant* D3D9Rtx::findShaderConstant(const D3D9CommonShader& shader, const std::string& name) {
+    const std::vector<DxsoCtab::Constant>& ctab = shader.GetCtabConstants();
+    if (name.empty() || ctab.empty()) {
+      return nullptr;
+    }
+    constexpr size_t kLookups = 4096;
+    if (m_constantLookups.empty()) {
+      m_constantLookups.resize(kLookups);
+    }
+    const uint64_t code = shader.GetBytecodeHash();
+    const uint64_t generation = g_rtxOptionDrawGeneration.load(std::memory_order_acquire);
+    const uint64_t mixed = (code ^ (reinterpret_cast<uintptr_t>(&name) >> 3)) * 0x9E3779B97F4A7C15ull;
+    ConstantLookup& lookup = m_constantLookups[(mixed >> 40) & (kLookups - 1)];
+    if (lookup.shader != code || lookup.pName != &name || lookup.generation != generation || lookup.index >= int32_t(ctab.size())) {
+      const DxsoCtab::Constant* pConstant = findCtabConstant(ctab, name);
+      lookup.shader = code;
+      lookup.pName = &name;
+      lookup.generation = generation;
+      lookup.index = pConstant != nullptr ? int32_t(pConstant - ctab.data()) : -1;
+    }
+    return lookup.index >= 0 ? &ctab[lookup.index] : nullptr;
+  }
+
+  const DxsoCtab::Constant* D3D9Rtx::findShaderMatrix(const D3D9CommonShader& shader, const std::string& name) {
+    const DxsoCtab::Constant* pConstant = findShaderConstant(shader, name);
+    return pConstant != nullptr && pConstant->isMatrix() ? pConstant : nullptr;
+  }
+
+  XXH64_hash_t D3D9Rtx::captureCameraState() const {
+    const auto add = [](const ShaderCameraPose& camera, XXH64_hash_t seed) {
+      const Matrix4 parts[2] = { camera.worldToView, camera.viewToProjection };
+      return XXH3_64bits_withSeed(parts, sizeof(parts), seed);
+    };
+    XXH64_hash_t key = uint64_t(m_worldSpaceHasMainCamera) | uint64_t(m_worldSpaceHasPreviousMainCamera) << 1 |
+      uint64_t(m_worldSpaceFrameCamera.resolved) << 2 | uint64_t(m_worldSpaceFrameCamera.current) << 3 |
+      uint64_t(m_worldSpaceFrameCamera.committed) << 4;
+    key = add(m_worldSpaceMainCamera, key);
+    key = add(m_worldSpacePreviousMainCamera, key);
+    return add(m_worldSpaceFrameCamera.camera, key);
+  }
+
+  XXH64_hash_t D3D9Rtx::resolvedCaptureKey() {
+    const uint64_t generation = g_rtxOptionDrawGeneration.load(std::memory_order_acquire);
+    if (m_worldSpaceNames.captureGeneration != generation) {
+      return kEmptyHash;  // computeWorldSpaceCapture reads the names first
+    }
+    const D3D9CommonShader& shader = *d3d9State().vertexShader->GetCommonShader();
+    const uint64_t code = shader.GetBytecodeHash();
+    constexpr size_t kShaders = 512;
+    if (m_captureRegisters.empty()) {
+      m_captureRegisters.resize(kShaders);
+    }
+    CaptureRegisters& registers = m_captureRegisters[(code * 0x9E3779B97F4A7C15ull >> 40) & (kShaders - 1)];
+    if (registers.shader != code || registers.generation != generation) {
+      registers.shader = code;
+      registers.generation = generation;
+      registers.ranges.clear();
+      registers.usable = WorldSpaceCapture::reuseResolvedMatrices() && !WorldSpaceCapture::autoDetect() &&
+        !WorldSpaceCapture::relativeClipMatrices() && m_worldSpaceNames.boolGated.empty();
+      const auto add = [&](const std::string& name) {
+        const DxsoCtab::Constant* pConstant = findShaderConstant(shader, name);
+        if (pConstant == nullptr) {
+          return;
+        }
+        registers.usable = registers.usable && !pConstant->traced;
+        if (pConstant->registerIndex < caps::MaxFloatConstantsVS) {
+          const std::pair<uint32_t, uint32_t> range { pConstant->registerIndex,
+            std::min(pConstant->registerCount, caps::MaxFloatConstantsVS - pConstant->registerIndex) };
+          if (std::find(registers.ranges.begin(), registers.ranges.end(), range) == registers.ranges.end()) {
+            registers.ranges.push_back(range);
+          }
+        }
+      };
+      for (const std::vector<std::string>* pNames : { &m_worldSpaceNames.camera, &m_worldSpaceNames.objectToView,
+                                                      &m_worldSpaceNames.sharedCamera }) {
+        for (const std::string& name : *pNames) {
+          add(name);
+        }
+      }
+      for (const auto& [target, source] : m_worldSpaceNames.substitutes) {
+        add(target);
+        add(source);
+      }
+      add(WorldSpaceCapture::worldToViewConstant());
+      add(WorldSpaceCapture::viewToProjectionConstant());
+      add(WorldSpaceCapture::worldToProjectionConstant());
+    }
+    if (!registers.usable || registers.ranges.empty()) {
+      return kEmptyHash;
+    }
+    const D3D9ShaderConstantsVSSoftware& constants = d3d9State().vsConsts;
+    XXH64_hash_t key = captureCameraState() ^ code ^ generation * 0x9E3779B97F4A7C15ull;
+    for (const auto& [first, count] : registers.ranges) {
+      key = XXH3_64bits_withSeed(&constants.fConsts[first], count * sizeof(constants.fConsts[0]), key);
+    }
+    return key;
+  }
+
   bool D3D9Rtx::resolveWorldSpaceCapture(DrawCallTransforms& transformData, XXH64_hash_t meshKey) {
+    if (!worldSpaceCaptureEnabled() || !m_parent->UseProgrammableVS() || !useVertexCapture() ||
+        d3d9State().vertexShader == nullptr) {
+      return computeWorldSpaceCapture(transformData, meshKey);
+    }
+    const XXH64_hash_t key = resolvedCaptureKey();
+    if (key == kEmptyHash) {
+      return computeWorldSpaceCapture(transformData, meshKey);
+    }
+    constexpr size_t kResults = 2048;
+    if (m_resolvedCaptures.empty()) {
+      m_resolvedCaptures.resize(kResults);
+    }
+    ResolvedCapture& known = m_resolvedCaptures[key & (kResults - 1)];
+    const uint32_t checkFrames = WorldSpaceCapture::reuseUnchangedDrawsCheckFrames();
+    const bool check = known.key == key && checkFrames != 0 && m_reuseFrame % checkFrames == 0;
+    if (known.key == key && !check) {
+      ++m_resolvedCaptureHits;
+      WorldSpaceCaptureDraw& draw = m_worldSpaceDraw;
+      draw.active = true;
+      draw.vertexLightingResolved = false;
+      draw.deferSubmission = known.deferSubmission;
+      draw.deferredSerial = 0;
+      draw.placement = known.placement;
+      draw.patches.assign(known.patches.begin(), known.patches.end());
+      draw.unhashed = known.unhashed;
+      draw.eyeRelative = false;
+      draw.stableRegisters.clear();
+      draw.placedByConstants = false;
+      draw.ownCamera = false;
+      draw.cameraUnconfirmed = false;
+      draw.relativeMultiply = false;
+      draw.objectToWorld = known.objectToWorld;
+      draw.blended = false;
+      draw.reference = known.transforms;
+      transformData.objectToWorld = Matrix4();
+      transformData.worldToView = known.transforms.worldToView;
+      transformData.viewToProjection = known.transforms.viewToProjection;
+      m_worldSpaceWorldToView = known.drawCamera.worldToView;
+      m_worldSpaceViewToProjection = known.drawCamera.viewToProjection;
+      m_worldSpaceHasCamera = true;
+      if (known.cameraVote != kEmptyHash) {
+        WorldSpaceFrameCamera& vote = m_worldSpaceFrameCameras[known.cameraVote];
+        vote.worldToView = known.drawCamera.worldToView;
+        vote.viewToProjection = known.drawCamera.viewToProjection;
+        ++vote.draws;
+      }
+      WorldSpaceShaderDraws& shaderDraws = m_worldSpaceShaderDraws[d3d9State().vertexShader->GetCommonShader()->GetBytecodeHash()];
+      ++shaderDraws.draws;
+      ++shaderDraws.captured;
+      return true;
+    }
+
+    ++m_resolvedCaptureMisses;
+    const XXH64_hash_t cameraState = captureCameraState();
+    const bool resolved = computeWorldSpaceCapture(transformData, meshKey);
+    const auto same = [](const Matrix4& a, const Matrix4& b) { return memcmp(&a, &b, sizeof(a)) == 0; };
+    if (check) {
+      const WorldSpaceCaptureDraw& draw = m_worldSpaceDraw;
+      const bool equal = resolved && draw.active && draw.deferSubmission == known.deferSubmission && draw.unhashed == known.unhashed &&
+        same(draw.placement, known.placement) && draw.objectToWorld.has_value() == known.objectToWorld.has_value() &&
+        (!draw.objectToWorld.has_value() || same(*draw.objectToWorld, *known.objectToWorld)) &&
+        same(transformData.worldToView, known.transforms.worldToView) &&
+        same(transformData.viewToProjection, known.transforms.viewToProjection) &&
+        same(m_worldSpaceWorldToView, known.drawCamera.worldToView) &&
+        same(m_worldSpaceViewToProjection, known.drawCamera.viewToProjection) && m_worldSpaceCameraVote == known.cameraVote &&
+        draw.patches.size() == known.patches.size() &&
+        std::equal(draw.patches.begin(), draw.patches.end(), known.patches.begin(), [](const auto& a, const auto& b) {
+          return a.first == b.first && memcmp(&a.second, &b.second, sizeof(a.second)) == 0;
+        });
+      if (!equal && ++m_resolvedCaptureMismatches <= 20) {
+        Logger::warn(str::format("[CaptureReuse] mismatch in shader ", std::hex,
+                                 d3d9State().vertexShader->GetCommonShader()->GetBytecodeHash()));
+      }
+    }
+    // A draw that changed the camera's state was not resolved with the state in its key.
+    if (resolved && cameraState == captureCameraState()) {
+      known.key = key;
+      known.cameraVote = m_worldSpaceCameraVote;
+      known.deferSubmission = m_worldSpaceDraw.deferSubmission;
+      known.patches.assign(m_worldSpaceDraw.patches.begin(), m_worldSpaceDraw.patches.end());
+      known.unhashed = m_worldSpaceDraw.unhashed;
+      known.placement = m_worldSpaceDraw.placement;
+      known.objectToWorld = m_worldSpaceDraw.objectToWorld;
+      known.drawCamera.worldToView = m_worldSpaceWorldToView;
+      known.drawCamera.viewToProjection = m_worldSpaceViewToProjection;
+      known.transforms = m_worldSpaceDraw.reference;
+    }
+    return resolved;
+  }
+
+  bool D3D9Rtx::computeWorldSpaceCapture(DrawCallTransforms& transformData, XXH64_hash_t meshKey) {
+    m_worldSpaceCameraVote = kEmptyHash;
     m_worldSpaceDraw.active = false;
     m_worldSpaceDraw.vertexLightingResolved = false;
     m_worldSpaceDraw.deferSubmission = false;
     m_worldSpaceDraw.deferredSerial = 0;
     m_worldSpaceDraw.placement = Matrix4();
     m_worldSpaceDraw.patches.clear();
-    m_worldSpaceDraw.unhashed.clear();
+    m_worldSpaceDraw.unhashed = {};
     m_worldSpaceDraw.eyeRelative = false;
     m_worldSpaceDraw.stableRegisters.clear();
     m_worldSpaceDraw.placedByConstants = false;
     m_worldSpaceDraw.ownCamera = false;
     m_worldSpaceDraw.cameraUnconfirmed = false;
     m_worldSpaceDraw.relativeMultiply = false;
+    m_worldSpaceDraw.objectToWorld.reset();
+    m_worldSpaceDraw.blended = false;
 
     if (!worldSpaceCaptureEnabled() || !m_parent->UseProgrammableVS() || !useVertexCapture() ||
         d3d9State().vertexShader == nullptr) {
       return false;
     }
 
-    if (m_worldSpaceNames.cameraSource != WorldSpaceCapture::cameraConstants()) {
-      m_worldSpaceNames.cameraSource = WorldSpaceCapture::cameraConstants();
-      m_worldSpaceNames.camera = splitNameList(m_worldSpaceNames.cameraSource);
-    }
-    if (m_worldSpaceNames.substituteSource != WorldSpaceCapture::substituteConstants()) {
-      m_worldSpaceNames.substituteSource = WorldSpaceCapture::substituteConstants();
-      m_worldSpaceNames.substitutes.clear();
-      for (const std::string& pair : splitNameList(m_worldSpaceNames.substituteSource)) {
-        const size_t separator = pair.find('=');
-        if (separator != std::string::npos) {
-          m_worldSpaceNames.substitutes.emplace_back(trimName(pair.substr(0, separator)), trimName(pair.substr(separator + 1)));
+    // The names only change with an option.
+    const uint64_t optionGeneration = g_rtxOptionDrawGeneration.load(std::memory_order_acquire);
+    if (m_worldSpaceNames.captureGeneration != optionGeneration) {
+      m_worldSpaceNames.captureGeneration = optionGeneration;
+      if (m_worldSpaceNames.cameraSource != WorldSpaceCapture::cameraConstants()) {
+        m_worldSpaceNames.cameraSource = WorldSpaceCapture::cameraConstants();
+        m_worldSpaceNames.camera = splitNameList(m_worldSpaceNames.cameraSource);
+      }
+      if (m_worldSpaceNames.substituteSource != WorldSpaceCapture::substituteConstants()) {
+        m_worldSpaceNames.substituteSource = WorldSpaceCapture::substituteConstants();
+        m_worldSpaceNames.substitutes.clear();
+        for (const std::string& pair : splitNameList(m_worldSpaceNames.substituteSource)) {
+          const size_t separator = pair.find('=');
+          if (separator != std::string::npos) {
+            m_worldSpaceNames.substitutes.emplace_back(trimName(pair.substr(0, separator)), trimName(pair.substr(separator + 1)));
+          }
         }
       }
-    }
-    if (m_worldSpaceNames.sharedCameraSource != WorldSpaceCapture::sharedCameraConstants()) {
-      m_worldSpaceNames.sharedCameraSource = WorldSpaceCapture::sharedCameraConstants();
-      m_worldSpaceNames.sharedCamera = splitNameList(m_worldSpaceNames.sharedCameraSource);
-    }
-    if (m_worldSpaceNames.unprojectSource != WorldSpaceCapture::unprojectConstants()) {
-      m_worldSpaceNames.unprojectSource = WorldSpaceCapture::unprojectConstants();
-      m_worldSpaceNames.unproject = splitNameList(m_worldSpaceNames.unprojectSource);
-    }
-    if (m_worldSpaceNames.objectToViewSource != WorldSpaceCapture::objectToViewConstants()) {
-      m_worldSpaceNames.objectToViewSource = WorldSpaceCapture::objectToViewConstants();
-      m_worldSpaceNames.objectToView = splitNameList(m_worldSpaceNames.objectToViewSource);
-    }
-    if (m_worldSpaceNames.boolGatedSource != WorldSpaceCapture::boolGatedConstants()) {
-      m_worldSpaceNames.boolGatedSource = WorldSpaceCapture::boolGatedConstants();
-      m_worldSpaceNames.boolGated.clear();
-      for (const std::string& pair : splitNameList(m_worldSpaceNames.boolGatedSource)) {
-        const size_t separator = pair.find(':');
-        if (separator != std::string::npos) {
-          m_worldSpaceNames.boolGated.emplace_back(trimName(pair.substr(0, separator)), trimName(pair.substr(separator + 1)));
+      if (m_worldSpaceNames.sharedCameraSource != WorldSpaceCapture::sharedCameraConstants()) {
+        m_worldSpaceNames.sharedCameraSource = WorldSpaceCapture::sharedCameraConstants();
+        m_worldSpaceNames.sharedCamera = splitNameList(m_worldSpaceNames.sharedCameraSource);
+      }
+      if (m_worldSpaceNames.unprojectSource != WorldSpaceCapture::unprojectConstants()) {
+        m_worldSpaceNames.unprojectSource = WorldSpaceCapture::unprojectConstants();
+        m_worldSpaceNames.unproject = splitNameList(m_worldSpaceNames.unprojectSource);
+      }
+      if (m_worldSpaceNames.objectToViewSource != WorldSpaceCapture::objectToViewConstants()) {
+        m_worldSpaceNames.objectToViewSource = WorldSpaceCapture::objectToViewConstants();
+        m_worldSpaceNames.objectToView = splitNameList(m_worldSpaceNames.objectToViewSource);
+      }
+      if (m_worldSpaceNames.boolGatedSource != WorldSpaceCapture::boolGatedConstants()) {
+        m_worldSpaceNames.boolGatedSource = WorldSpaceCapture::boolGatedConstants();
+        m_worldSpaceNames.boolGated.clear();
+        for (const std::string& pair : splitNameList(m_worldSpaceNames.boolGatedSource)) {
+          const size_t separator = pair.find(':');
+          if (separator != std::string::npos) {
+            m_worldSpaceNames.boolGated.emplace_back(trimName(pair.substr(0, separator)), trimName(pair.substr(separator + 1)));
+          }
         }
       }
-    }
-    if (m_worldSpaceNames.ignoredSource != WorldSpaceCapture::ignoredConstants()) {
-      m_worldSpaceNames.ignoredSource = WorldSpaceCapture::ignoredConstants();
-      m_worldSpaceNames.ignored = splitNameList(m_worldSpaceNames.ignoredSource);
+      if (m_worldSpaceNames.ignoredSource != WorldSpaceCapture::ignoredConstants()) {
+        m_worldSpaceNames.ignoredSource = WorldSpaceCapture::ignoredConstants();
+        m_worldSpaceNames.ignored = splitNameList(m_worldSpaceNames.ignoredSource);
+      }
     }
 
     const D3D9CommonShader* pShader = d3d9State().vertexShader->GetCommonShader();
@@ -1059,9 +1264,9 @@ namespace dxvk {
     // register, or a discovered combined constant in a shader without a world-to-view constant. Each draw's constant is
     // divided by the frame's camera, so the replay writes world positions and every draw shares one camera.
     // See documentation/WorldSpaceShaderCapture.md, "Per-object combined matrices".
-    const DxsoCtab::Constant* pRegisterCombined = findCtabMatrix(ctab, WorldSpaceCapture::worldToProjectionConstant());
+    const DxsoCtab::Constant* pRegisterCombined = findShaderMatrix(*pShader, WorldSpaceCapture::worldToProjectionConstant());
     const bool registerCombined = WorldSpaceCapture::autoDetect() && pRegisterCombined != nullptr &&
-      (pRegisterCombined->traced || findCtabMatrix(ctab, WorldSpaceCapture::worldToViewConstant()) == nullptr);
+      (pRegisterCombined->traced || findShaderMatrix(*pShader, WorldSpaceCapture::worldToViewConstant()) == nullptr);
     std::optional<WorldSpaceFrameCamera> registerCamera;
     // The projection a combined-register draw is unprojected with, when it is not the frame camera's, as a weapon's.
     std::optional<Matrix4> registerOwnProjection;
@@ -1148,9 +1353,9 @@ namespace dxvk {
     // the projection becomes view-to-world (below), which also covers a view constant that is not on the position's path.
     // Projections are told apart by value, since discovery can name the camera with the combined constant alone.
     std::optional<WorldSpaceFrameCamera> viewSpaceCamera;
-    const bool shaderHasView = findCtabMatrix(ctab, WorldSpaceCapture::worldToViewConstant()) != nullptr;
+    const bool shaderHasView = findShaderMatrix(*pShader, WorldSpaceCapture::worldToViewConstant()) != nullptr;
     const auto isAffineCameraConstant = [&](const std::string& name) {
-      const DxsoCtab::Constant* pConstant = findCtabMatrix(ctab, name);
+      const DxsoCtab::Constant* pConstant = findShaderMatrix(*pShader, name);
       if (pConstant == nullptr || pConstant->traced || name == WorldSpaceCapture::worldToProjectionConstant()) {
         return false;
       }
@@ -1160,11 +1365,11 @@ namespace dxvk {
     const bool hasAffineCameraConstant = registerCombined && !shaderHasView &&
       std::any_of(m_worldSpaceNames.camera.begin(), m_worldSpaceNames.camera.end(), isAffineCameraConstant);
     const bool projectionOnlyShader = !registerCombined && pMainCamera != nullptr && !shaderHasView &&
-      findCtabMatrix(ctab, WorldSpaceCapture::worldToProjectionConstant()) == nullptr &&
+      findShaderMatrix(*pShader, WorldSpaceCapture::worldToProjectionConstant()) == nullptr &&
       std::none_of(m_worldSpaceNames.objectToView.begin(), m_worldSpaceNames.objectToView.end(),
-                   [&](const std::string& name) { return findCtabMatrix(ctab, name) != nullptr; });
+                   [&](const std::string& name) { return findShaderMatrix(*pShader, name) != nullptr; });
     for (const std::string& name : m_worldSpaceNames.camera) {
-      const DxsoCtab::Constant* pConstant = findCtabMatrix(ctab, name);
+      const DxsoCtab::Constant* pConstant = findShaderMatrix(*pShader, name);
       if (pConstant == nullptr || (projectionOnlyShader && isAffineCameraConstant(name))) {
         continue;
       }
@@ -1184,6 +1389,7 @@ namespace dxvk {
           return false;
         }
         m_worldSpaceDraw.placement = isIdentityTransform(residual) ? Matrix4() : snapTransform(residual);
+        m_worldSpaceDraw.objectToWorld = residual;
         for (uint32_t row = 0; row < pConstant->registerCount; ++row) {
           m_worldSpaceDraw.patches.emplace_back(pConstant->registerIndex + row, constantRegister(*pConstant, residual, row));
         }
@@ -1289,9 +1495,9 @@ namespace dxvk {
 
     // An object-to-view constant becomes object-to-world by dividing out the draw's own world-to-view constant,
     // or the main camera's when the shader has none.
-    const DxsoCtab::Constant* pDrawView = findCtabMatrix(ctab, WorldSpaceCapture::worldToViewConstant());
+    const DxsoCtab::Constant* pDrawView = findShaderMatrix(*pShader, WorldSpaceCapture::worldToViewConstant());
     for (const std::string& name : m_worldSpaceNames.objectToView) {
-      const DxsoCtab::Constant* pConstant = findCtabMatrix(ctab, name);
+      const DxsoCtab::Constant* pConstant = findShaderMatrix(*pShader, name);
       if (pConstant == nullptr || pConstant->registerCount != 4 ||
           pConstant->registerIndex + pConstant->registerCount > caps::MaxFloatConstantsVS) {
         continue;
@@ -1319,11 +1525,11 @@ namespace dxvk {
     const char* pSubstituteNote = nullptr;
     std::optional<WorldSpaceFrameCamera> substituteCamera;
     for (const auto& [targetName, sourceName] : m_worldSpaceNames.substitutes) {
-      const DxsoCtab::Constant* pTarget = findCtabConstant(ctab, targetName);
+      const DxsoCtab::Constant* pTarget = findShaderConstant(*pShader, targetName);
       if (pTarget == nullptr) {
         continue;
       }
-      const DxsoCtab::Constant* pSource = findCtabConstant(ctab, sourceName);
+      const DxsoCtab::Constant* pSource = findShaderConstant(*pShader, sourceName);
       if (pSource == nullptr) {
         pSubstituteNote = "substitute source missing";
         continue;
@@ -1351,9 +1557,10 @@ namespace dxvk {
           recordCameraHandover(camera, mainProjection);
         }
         // Only a second view in the scene makes a camera that moved further than its last step doubtful.
-        if (mainProjection && (isMainCameraInMotion(view) || m_cameraHandover.onlyView(camera))) {
+        if (mainProjection && (isSceneCamera(view) || m_cameraHandover.onlyView(camera))) {
           substituteCamera = camera;
           m_worldSpaceDraw.placement = isIdentityTransform(objectToWorld) ? Matrix4() : snapTransform(objectToWorld);
+          m_worldSpaceDraw.objectToWorld = objectToWorld;
           for (uint32_t row = 0; row < pTarget->registerCount; ++row) {
             m_worldSpaceDraw.patches.emplace_back(pTarget->registerIndex + row, constantRegister(*pTarget, objectToWorld, row));
           }
@@ -1393,7 +1600,7 @@ namespace dxvk {
     // one value in a frame. An object with a world matrix of its own has the camera matrix multiplied into its own,
     // and dividing the camera out recovers its object-to-world matrix.
     for (const std::string& name : m_worldSpaceNames.sharedCamera) {
-      const DxsoCtab::Constant* pConstant = findCtabMatrix(ctab, name);
+      const DxsoCtab::Constant* pConstant = findShaderMatrix(*pShader, name);
       if (pConstant == nullptr || pConstant->registerIndex + pConstant->registerCount > caps::MaxFloatConstantsVS) {
         continue;
       }
@@ -1440,6 +1647,7 @@ namespace dxvk {
 
       // Placement is a matching key. The replay retains the unrounded transform.
       m_worldSpaceDraw.placement = identityPlacement ? Matrix4() : snapTransform(objectToWorld);
+      m_worldSpaceDraw.objectToWorld = objectToWorld;
       sharedCamera = *pReference;
       sharedCamera->viewToProjection = drawProjection;
       for (uint32_t row = 0; row < pConstant->registerCount; ++row) {
@@ -1447,9 +1655,9 @@ namespace dxvk {
       }
     }
 
-    const DxsoCtab::Constant* pWorldToView = findCtabMatrix(ctab, WorldSpaceCapture::worldToViewConstant());
-    const DxsoCtab::Constant* pViewToProjection = findCtabMatrix(ctab, WorldSpaceCapture::viewToProjectionConstant());
-    const DxsoCtab::Constant* pWorldToProjection = findCtabMatrix(ctab, WorldSpaceCapture::worldToProjectionConstant());
+    const DxsoCtab::Constant* pWorldToView = findShaderMatrix(*pShader, WorldSpaceCapture::worldToViewConstant());
+    const DxsoCtab::Constant* pViewToProjection = findShaderMatrix(*pShader, WorldSpaceCapture::viewToProjectionConstant());
+    const DxsoCtab::Constant* pWorldToProjection = findShaderMatrix(*pShader, WorldSpaceCapture::worldToProjectionConstant());
     // Without a world-to-view constant, a combined world-to-projection constant is split into its two parts.
     Matrix4 splitView;
     Matrix4 splitProjection;
@@ -1460,7 +1668,7 @@ namespace dxvk {
       (pWorldToView != nullptr && (pViewToProjection != nullptr || pWorldToProjection != nullptr)));
     const bool unproject = m_worldSpaceHasMainCamera &&
       std::any_of(m_worldSpaceNames.unproject.begin(), m_worldSpaceNames.unproject.end(),
-                  [&](const std::string& name) { return findCtabConstant(ctab, name) != nullptr; });
+                  [&](const std::string& name) { return findShaderConstant(*pShader, name) != nullptr; });
     const bool firstDraw = m_worldSpaceLoggedShaders.size() < 512 && m_worldSpaceLoggedShaders.insert(pShader->GetBytecodeHash()).second;
     std::optional<WorldSpaceFrameCamera> relativeCamera;
     std::string relativeNote;
@@ -1496,7 +1704,8 @@ namespace dxvk {
 
       if (hasNamedCamera) {
         const Matrix4 cameraParts[2] = { m_worldSpaceWorldToView, m_worldSpaceViewToProjection };
-        WorldSpaceFrameCamera& frameCamera = m_worldSpaceFrameCameras[XXH3_64bits(cameraParts, sizeof(cameraParts))];
+        m_worldSpaceCameraVote = XXH3_64bits(cameraParts, sizeof(cameraParts));
+        WorldSpaceFrameCamera& frameCamera = m_worldSpaceFrameCameras[m_worldSpaceCameraVote];
         frameCamera.worldToView = m_worldSpaceWorldToView;
         frameCamera.viewToProjection = m_worldSpaceViewToProjection;
         ++frameCamera.draws;
@@ -1505,7 +1714,7 @@ namespace dxvk {
         // The current scene camera must match both the view and projection, so a weapon camera at the same position
         // cannot replace it. Shared-matrix draws use this same camera when removing their projection.
         if (m_worldSpaceHasMainCamera && !m_worldSpaceFrameCamera.committed &&
-            isMainCameraInMotion(m_worldSpaceWorldToView) &&
+            isSceneCamera(m_worldSpaceWorldToView) &&
             similarShaderProjection(m_worldSpaceViewToProjection, m_worldSpaceMainCamera.viewToProjection)) {
           m_worldSpaceFrameCamera.camera = frameCamera;
           m_worldSpaceFrameCamera.resolved = true;
@@ -1550,6 +1759,7 @@ namespace dxvk {
     if (unproject) {
       m_worldSpaceDraw.patches.clear();
       m_worldSpaceDraw.placement = Matrix4();
+      m_worldSpaceDraw.objectToWorld.reset();
     }
 
     WorldSpaceShaderDraws& shaderDraws = m_worldSpaceShaderDraws[pShader->GetBytecodeHash()];
@@ -1560,17 +1770,22 @@ namespace dxvk {
     }
     ++shaderDraws.captured;
 
+    const auto leaveUnhashed = [this](uint32_t reg) {
+      if (reg < caps::MaxFloatConstantsVS) {
+        m_worldSpaceDraw.unhashed[reg / 64] |= uint64_t(1) << (reg % 64);
+      }
+    };
     for (const std::string& name : m_worldSpaceNames.ignored) {
-      if (const DxsoCtab::Constant* pConstant = findCtabConstant(ctab, name)) {
+      if (const DxsoCtab::Constant* pConstant = findShaderConstant(*pShader, name)) {
         for (uint32_t row = 0; row < pConstant->registerCount; ++row) {
-          m_worldSpaceDraw.unhashed.push_back(pConstant->registerIndex + row);
+          leaveUnhashed(pConstant->registerIndex + row);
         }
       }
     }
 
     // A float constant gated by a bool the draw leaves off is not read by the shader.
     for (const auto& [floatName, boolName] : m_worldSpaceNames.boolGated) {
-      const DxsoCtab::Constant* pFloat = findCtabConstant(ctab, floatName);
+      const DxsoCtab::Constant* pFloat = findShaderConstant(*pShader, floatName);
       if (pFloat == nullptr) {
         continue;
       }
@@ -1585,15 +1800,17 @@ namespace dxvk {
       }
       if (!enabled) {
         for (uint32_t row = 0; row < pFloat->registerCount; ++row) {
-          m_worldSpaceDraw.unhashed.push_back(pFloat->registerIndex + row);
+          leaveUnhashed(pFloat->registerIndex + row);
         }
       }
     }
 
     // Registers the shader does not declare keep the values of other draws.
-    auto declared = m_declaredRegisters.find(pShader->GetBytecodeHash());
-    if (declared == m_declaredRegisters.end()) {
-      std::vector<bool> mask;
+    auto declared = m_undeclaredRegisters.find(pShader->GetBytecodeHash());
+    if (declared == m_undeclaredRegisters.end()) {
+      DxsoConstantMask undeclared;
+      undeclared.fill(~uint64_t(0));
+      bool any = false;
       constexpr uint32_t kFloatRegisterSet = 2;
       for (const DxsoCtab::Constant& constant : ctab) {
         // A traced matrix is not a declaration: a shader whose table was stripped declares nothing, so every register
@@ -1601,21 +1818,16 @@ namespace dxvk {
         if (constant.registerSet != kFloatRegisterSet || constant.traced) {
           continue;
         }
-        if (mask.empty()) {
-          mask.assign(caps::MaxFloatConstantsVS, false);
-        }
+        any = true;
         for (uint32_t row = 0; row < constant.registerCount && constant.registerIndex + row < caps::MaxFloatConstantsVS; ++row) {
-          mask[constant.registerIndex + row] = true;
+          const uint32_t reg = constant.registerIndex + row;
+          undeclared[reg / 64] &= ~(uint64_t(1) << (reg % 64));
         }
       }
-      declared = m_declaredRegisters.emplace(pShader->GetBytecodeHash(), std::move(mask)).first;
+      declared = m_undeclaredRegisters.emplace(pShader->GetBytecodeHash(), any ? undeclared : DxsoConstantMask {}).first;
     }
-    if (!declared->second.empty()) {
-      for (uint32_t reg = 0; reg < caps::MaxFloatConstantsVS; ++reg) {
-        if (!declared->second[reg]) {
-          m_worldSpaceDraw.unhashed.push_back(reg);
-        }
-      }
+    for (uint32_t word = 0; word < declared->second.size(); ++word) {
+      m_worldSpaceDraw.unhashed[word] |= declared->second[word];
     }
 
     // The compiler can put a shader's own literals into rows of a constant-table matrix the shader never reads, such
@@ -1676,8 +1888,8 @@ namespace dxvk {
     for (const auto& [reg, value] : m_worldSpaceDraw.patches) {
       leaveOut(reg);
     }
-    for (const uint32_t reg : m_worldSpaceDraw.unhashed) {
-      leaveOut(reg);
+    for (uint32_t word = 0; word < mask.size(); ++word) {
+      mask[word] &= ~m_worldSpaceDraw.unhashed[word];
     }
 
     const XXH64_hash_t shader = d3d9State().vertexShader->GetCommonShader()->GetBytecodeHash();
@@ -1924,9 +2136,29 @@ namespace dxvk {
                            m_worldSpaceHasPreviousMainCamera ? &m_worldSpacePreviousMainCamera.worldToView : nullptr);
   }
 
+  bool D3D9Rtx::isSceneCamera(const Matrix4& worldToView) const {
+    return WorldSpaceCapture::singleSceneTarget() || isMainCameraInMotion(worldToView);
+  }
+
   bool D3D9Rtx::mainCameraMoved() const {
-    return m_worldSpaceHasPreviousMainCamera &&
-      !isNearMatrix(m_worldSpaceMainCamera.worldToView, m_worldSpacePreviousMainCamera.worldToView);
+    if (!m_worldSpaceHasPreviousMainCamera) {
+      return false;
+    }
+    // Compared by its place and its axes. The translation of a view matrix grows with the distance to the world's
+    // origin, so a tolerance relative to its values would take a walking player far from the origin for a still one.
+    const Matrix4& now = m_worldSpaceMainCamera.worldToView;
+    const Matrix4& last = m_worldSpacePreviousMainCamera.worldToView;
+    for (uint32_t row = 0; row < 3; ++row) {
+      for (uint32_t column = 0; column < 3; ++column) {
+        if (std::abs(now[row][column] - last[row][column]) > 5e-5f) {
+          return true;
+        }
+      }
+    }
+    const Vector3 eye = inverseAffine(now)[3].xyz();
+    const float step = length(eye - inverseAffine(last)[3].xyz());
+    // The second limit is the noise of a camera divided out of 32-bit matrices.
+    return step > std::max(5e-4f, 2e-6f * length(eye));
   }
 
   void D3D9Rtx::endWorldSpaceCameraFrame() {
@@ -1987,13 +2219,38 @@ namespace dxvk {
     m_worldSpaceFrameKeys.clear();
 
 #if REMIX_D3D9_FRONTEND
-    // A skipped capture the frontend could not use was dropped, so the next frame captures every draw again.
-    const uint32_t captureMismatches = m_frontend.skippedCaptureMismatches();
+    // A skipped capture the frontend could not use was dropped, so the next frame captures that draw again.
+    const std::vector<uint64_t> captureMismatches = m_frontend.takeSkippedCaptureMismatches();
     m_captureInputsPrevious.swap(m_captureInputsCurrent);
     m_captureInputsCurrent.clear();
-    if (captureMismatches != m_skippedCaptureMismatches) {
-      m_skippedCaptureMismatches = captureMismatches;
+    m_pLastReused = nullptr;
+    m_frontendApp.finishDecisions();
+    m_decidedState = {};
+    if (++m_reuseFrame % 256 == 0) {
+      for (auto it = m_reusableDraws.begin(); it != m_reusableDraws.end();) {
+        it = it->second.frame + std::max(2u, WorldSpaceCapture::reuseDrawsAfterFrames()) < m_reuseFrame ? m_reusableDraws.erase(it) : std::next(it);
+      }
+      ++m_reuseEpoch;
+      if (m_reuseChecks != 0) {
+        Logger::info(str::format("[DrawReuse] checked ", m_reuseChecks, " draws, ", m_reuseMismatches, " mismatches"));
+        Logger::info(str::format("[CaptureReuse] ", m_resolvedCaptureHits, " reused, ", m_resolvedCaptureMisses, " worked out, ",
+                                 m_resolvedCaptureMismatches, " mismatches"));
+      }
+    }
+    m_skippedCaptureMismatches += uint32_t(captureMismatches.size());
+    if (!WorldSpaceCapture::recaptureOnlyMismatches() && !captureMismatches.empty()) {
       m_captureInputsPrevious.clear();
+    }
+    for (const uint64_t slot : captureMismatches) {
+      // A draw without a slot cannot be told apart from the others.
+      if (slot == 0) {
+        m_captureInputsPrevious.clear();
+        break;
+      }
+      m_captureInputsPrevious.erase(slot);
+    }
+    if (WorldSpaceCapture::logChangingConstants() && m_reuseFrame % 300 == 0) {
+      Logger::info(str::format("[CaptureSkip] so far: objects left out of a frame ", m_skippedCaptureMismatches, ", captures taken late ", m_lateCaptures));
     }
 #endif
 
@@ -2331,8 +2588,82 @@ namespace dxvk {
   }
 
   DxvkBufferSlice D3D9Rtx::allocVertexCaptureBuffer(const VkDeviceSize size) {
+    if (!recycleVertexCaptureBuffers()) {
+      perf::countD3D9(perf::D3D9Ctr::CaptureBuffersCreated);
+      return DxvkBufferSlice(createVertexCaptureBuffer(m_parent->GetDXVKDevice().ptr(), size));
+    }
+
+    // Four size classes per power of two, so meshes of similar sizes share buffers at up to a quarter of slack.
+    VkDeviceSize step = 256;
+    while (step * 8 < size) {
+      step *= 2;
+    }
+    const VkDeviceSize classSize = align(size, step);
+
+    auto& pool = m_captureBufferPool[classSize];
+    // A buffer that only the pool references cannot get a new reference elsewhere, and one that is not in use has no
+    // pending GPU work. A few buffers can be held longer than the rest, such as those of a deferred draw.
+    const uint32_t tries = uint32_t(std::min<size_t>(pool.size(), 4));
+    for (uint32_t i = 0; i < tries; ++i) {
+      PooledCaptureBuffer entry = std::move(pool.front());
+      pool.pop_front();
+      if (entry.buffer->getRefCount() == 1 && !entry.buffer->isInUse()) {
+        entry.lastUsedFrame = m_d3d9FrameIndex;
+        DxvkBufferSlice slice(entry.buffer, 0, size);
+        pool.push_back(std::move(entry));
+        ++m_captureBuffersReused;
+        return slice;
+      }
+      pool.push_back(std::move(entry));
+    }
+
     perf::countD3D9(perf::D3D9Ctr::CaptureBuffersCreated);
-    return DxvkBufferSlice(createVertexCaptureBuffer(m_parent->GetDXVKDevice().ptr(), size));
+    ++m_captureBuffersCreated;
+    Rc<DxvkBuffer> buffer = createVertexCaptureBuffer(m_parent->GetDXVKDevice().ptr(), classSize);
+    pool.push_back({ buffer, m_d3d9FrameIndex });
+    return DxvkBufferSlice(buffer, 0, size);
+  }
+
+  void D3D9Rtx::trimCaptureBufferPool() {
+    constexpr uint32_t kTrimInterval = 32;
+    constexpr uint32_t kMaxUnusedFrames = 90;
+    if (m_d3d9FrameIndex % kTrimInterval != 0) {
+      return;
+    }
+    constexpr uint32_t kMaxUnusedBlendFrames = 1800;
+    for (auto it = m_blendMeshes.begin(); it != m_blendMeshes.end();) {
+      it = m_d3d9FrameIndex - it->second.lastUsedFrame > kMaxUnusedBlendFrames ? m_blendMeshes.erase(it) : std::next(it);
+    }
+    // Losing a place only makes its draw count as changed once.
+    constexpr size_t kMaxBlendPlaces = 8192;
+    if (m_blendPlaces.size() > kMaxBlendPlaces) {
+      m_blendPlaces.clear();
+    }
+    if (WorldSpaceCapture::logChangingConstants() && m_d3d9FrameIndex % (kTrimInterval * 16) == 0) {
+      Logger::info(str::format("[BlendXRayBones] ", m_blendMeshes.size(), " meshes, ", m_blendedDraws, " draws blended, ",
+                               m_blendRejected, " meshes captured instead"));
+    }
+    if (!recycleVertexCaptureBuffers()) {
+      m_captureBufferPool.clear();
+      return;
+    }
+    for (auto it = m_captureBufferPool.begin(); it != m_captureBufferPool.end();) {
+      auto& pool = it->second;
+      pool.erase(std::remove_if(pool.begin(), pool.end(), [&](const PooledCaptureBuffer& entry) {
+        return m_d3d9FrameIndex - entry.lastUsedFrame > kMaxUnusedFrames;
+      }), pool.end());
+      it = pool.empty() ? m_captureBufferPool.erase(it) : std::next(it);
+    }
+    if (WorldSpaceCapture::logChangingConstants() && m_d3d9FrameIndex % (kTrimInterval * 16) == 0) {
+      size_t buffers = 0;
+      VkDeviceSize bytes = 0;
+      for (const auto& [classSize, pool] : m_captureBufferPool) {
+        buffers += pool.size();
+        bytes += classSize * pool.size();
+      }
+      Logger::info(str::format("[CaptureBufferPool] ", buffers, " buffers, ", bytes >> 20, " MiB, reused ", m_captureBuffersReused,
+                               ", created ", m_captureBuffersCreated));
+    }
   }
 
   uint32_t D3D9Rtx::captureTexcoordSelector() const {
@@ -2435,7 +2766,7 @@ namespace dxvk {
 
     // Check if we should/can get colors
     const bool worldSpaceColor = m_worldSpaceDraw.active &&
-      (WorldSpaceCapture::captureVertexColor() || WorldSpaceCapture::recoverLitMaterials());
+      (WorldSpaceCapture::captureVertexColor() || WorldSpaceCapture::recoverLitMaterials() || takesUnlitVertexColor());
     if (BoundShaderHas(vertexShader, DxsoUsage::Color, false) && (d3d9State().pixelShader.ptr() == nullptr || worldSpaceColor)) {
       const uint32_t colorOffset = offsetof(CapturedVertex, color0);
       geoData.color0Buffer = RasterBuffer(slice, colorOffset, stride, VK_FORMAT_B8G8R8A8_UNORM);
@@ -2453,7 +2784,10 @@ namespace dxvk {
     data.baseVertex = (uint32_t)std::max(0, vertexIndexOffset);
     data.worldSpace = 0;
     data.texcoordSelector = captureTexcoordSelector();
-    data.unlitVertexColor = m_worldSpaceDraw.vertexLightingResolved;
+    data.unlitVertexColor = uint32_t(m_worldSpaceDraw.vertexLightingResolved ? CapturedColorMode::Unlit
+      : !takesUnlitVertexColor() ? CapturedColorMode::Output
+      : d3d9State().renderStates[D3DRS_ALPHABLENDENABLE] && d3d9State().renderStates[D3DRS_DESTBLEND] == D3DBLEND_ONE
+        ? CapturedColorMode::AddedLight : CapturedColorMode::Tint);
 
     // A replayed draw's own capture goes to the scratch buffer, and only the replay writes the captured vertices. Both
     // write the same vertices with no ordering between them, and in motion the draw's own capture, rebuilt with the main
@@ -2472,6 +2806,265 @@ namespace dxvk {
       // customWorldToProjection is not invalidated as its use is controlled by D3D9SpecConstantId::CustomVertexTransformEnabled being enabled
       ctx->bindResourceBuffer(getVertexCaptureBufferSlot(), cVertexDataSlice);
     });
+  }
+
+#if REMIX_D3D9_FRONTEND
+  namespace {
+    bool dynamicBuffer(const D3D9CommonBuffer& buffer, bool worldSpaceCapture);
+  }
+#endif
+
+  namespace {
+    // The bones of the X-Ray engine's skinning shaders (gamedata/shaders/r1/skin.h): three registers per bone, the rows
+    // of an affine matrix, indexed by the bone times three.
+    constexpr const char* kXRayBones = "sbones_array";
+
+    // A decoded vertex, in the layout the GPU skinning reads.
+    struct BlendVertex {
+      float position[3];
+      float normal[3];
+      float texcoord[2];
+      float weights[3];
+      uint8_t bones[4];
+    };
+    static_assert(sizeof(BlendVertex) == 48, "no padding, and the stride of the ray tracing vertices");
+  }
+
+  D3D9Rtx::BlendMesh D3D9Rtx::decodeBlendMesh(const VertexContext vertexContext[caps::MaxStreams], const int64_t firstVertex,
+                                              const uint32_t vertexCount, const uint32_t boneRegisters) {
+    BlendMesh mesh;
+    const VertexContext& stream = vertexContext[0];
+    const uint8_t* const pStream = static_cast<const uint8_t*>(stream.mappedSlice.mapPtr);
+    const auto reject = [&](const char* pReason) {
+      if (m_blendRejected++ < 20) {
+        Logger::info(str::format("[BlendXRayBones] a skinned mesh of ", vertexCount, " vertices is captured instead: ", pReason,
+                                 ". The first 20 are logged."));
+      }
+      return BlendMesh();
+    };
+    if (stream.mappedSlice.handle == VK_NULL_HANDLE || pStream == nullptr || stream.stride == 0) {
+      return reject("its vertices cannot be read");
+    }
+
+    const D3DVERTEXELEMENT9* pPosition = nullptr;
+    const D3DVERTEXELEMENT9* pNormal = nullptr;
+    const D3DVERTEXELEMENT9* pTangent = nullptr;
+    const D3DVERTEXELEMENT9* pBinormal = nullptr;
+    const D3DVERTEXELEMENT9* pTexcoord = nullptr;
+    const D3DVERTEXELEMENT9* pIndices = nullptr;
+    for (const auto& element : d3d9State().vertexDecl->GetElements()) {
+      if (element.Stream != 0) {
+        continue;
+      }
+      switch (element.Usage) {
+      case D3DDECLUSAGE_POSITION: if (element.UsageIndex == 0) pPosition = &element; break;
+      case D3DDECLUSAGE_NORMAL: if (element.UsageIndex == 0) pNormal = &element; break;
+      case D3DDECLUSAGE_TANGENT: if (element.UsageIndex == 0) pTangent = &element; break;
+      case D3DDECLUSAGE_BINORMAL: if (element.UsageIndex == 0) pBinormal = &element; break;
+      case D3DDECLUSAGE_TEXCOORD:
+        if (element.UsageIndex == 0) pTexcoord = &element;
+        if (element.UsageIndex == 1) pIndices = &element;
+        break;
+      default: break;
+      }
+    }
+    const auto isType = [&](const D3DVERTEXELEMENT9* pElement, D3DDECLTYPE type, uint32_t size) {
+      return pElement != nullptr && pElement->Type == type && pElement->Offset + size <= stream.stride;
+    };
+    if (!(isType(pPosition, D3DDECLTYPE_FLOAT4, 16) || isType(pPosition, D3DDECLTYPE_FLOAT3, 12)) ||
+        !isType(pNormal, D3DDECLTYPE_D3DCOLOR, 4) || !isType(pTangent, D3DDECLTYPE_D3DCOLOR, 4) ||
+        !isType(pBinormal, D3DDECLTYPE_D3DCOLOR, 4)) {
+      return reject("its vertex layout is not the engine's");
+    }
+    const bool fourBones = isType(pIndices, D3DDECLTYPE_D3DCOLOR, 4);
+    const bool wideTexcoord = isType(pTexcoord, D3DDECLTYPE_FLOAT4, 16);
+    if (!wideTexcoord && !isType(pTexcoord, D3DDECLTYPE_FLOAT2, 8)) {
+      return reject("its texture coordinates are not the engine's");
+    }
+
+    const int64_t start = int64_t(stream.offset) + int64_t(stream.stride) * firstVertex;
+    if (firstVertex < 0 || vertexCount == 0 || start + int64_t(stream.stride) * vertexCount > int64_t(stream.mappedSlice.length)) {
+      return reject("its vertices reach past the buffer");
+    }
+
+    // A D3DCOLOR holds x, y, z and w in its bytes 2, 1, 0 and 3.
+    const auto color = [](const uint8_t* pVertex, const D3DVERTEXELEMENT9* pElement, uint32_t component) -> uint32_t {
+      constexpr uint32_t kByte[4] = { 2, 1, 0, 3 };
+      return pVertex[pElement->Offset + kByte[component]];
+    };
+
+    // Two and three bones per vertex have the same declaration. The engine leaves the fourth component of the tangent
+    // and binormal at 0 in all vertices of a mesh with two, and keeps a weight and a bone there in a mesh with three.
+    // The whole buffer is looked at, since a drawn part of the mesh may use fewer bones than the rest.
+    uint32_t bonesPerVertex = fourBones ? 4 : wideTexcoord ? 2 : 1;
+    if (bonesPerVertex == 2) {
+      for (size_t at = stream.offset; at + stream.stride <= stream.mappedSlice.length; at += stream.stride) {
+        if (color(pStream + at, pTangent, 3) != 0 || color(pStream + at, pBinormal, 3) != 0) {
+          bonesPerVertex = 3;
+          break;
+        }
+      }
+    }
+
+    std::vector<BlendVertex> vertices(vertexCount);
+    uint32_t minRegister = UINT32_MAX;
+    uint32_t maxRegister = 0;
+    for (uint32_t i = 0; i < vertexCount; ++i) {
+      const uint8_t* const pVertex = pStream + start + size_t(i) * stream.stride;
+      BlendVertex& vertex = vertices[i];
+      float texcoord[4] = {};
+      std::memcpy(vertex.position, pVertex + pPosition->Offset, sizeof(vertex.position));
+      std::memcpy(texcoord, pVertex + pTexcoord->Offset, wideTexcoord ? 16 : 8);
+      vertex.texcoord[0] = texcoord[0];
+      vertex.texcoord[1] = texcoord[1];
+      Vector3 normal(float(color(pVertex, pNormal, 0)), float(color(pVertex, pNormal, 1)), float(color(pVertex, pNormal, 2)));
+      normal = normal * (2.f / 255.f) - Vector3(1.f);
+      const float normalLength = length(normal);
+      for (uint32_t axis = 0; axis < 3; ++axis) {
+        if (!std::isfinite(vertex.position[axis])) {
+          return reject("a position is not finite");
+        }
+        vertex.normal[axis] = normalLength > 0.f ? normal[axis] / normalLength : 0.f;
+      }
+      if (wideTexcoord && !(texcoord[2] >= 0.f && texcoord[2] < 256.f && texcoord[3] >= 0.f && texcoord[3] < 256.f)) {
+        return reject("a bone index is out of range");
+      }
+
+      uint32_t registers[4] = {};
+      float weights[3] = {};
+      const float normalW = float(color(pVertex, pNormal, 3)) / 255.f;
+      const float tangentW = float(color(pVertex, pTangent, 3)) / 255.f;
+      switch (bonesPerVertex) {
+      case 1:
+        registers[0] = color(pVertex, pNormal, 3);
+        break;
+      case 2:
+        // The weight is the second bone's.
+        registers[0] = uint32_t(texcoord[2]);
+        registers[1] = uint32_t(texcoord[3]);
+        weights[0] = 1.f - normalW;
+        break;
+      case 3:
+        registers[0] = uint32_t(texcoord[2]);
+        registers[1] = uint32_t(texcoord[3]);
+        registers[2] = color(pVertex, pBinormal, 3);
+        weights[0] = normalW;
+        weights[1] = tangentW;
+        break;
+      case 4:
+        for (uint32_t bone = 0; bone < 4; ++bone) {
+          registers[bone] = color(pVertex, pIndices, bone);
+        }
+        weights[0] = normalW;
+        weights[1] = tangentW;
+        weights[2] = float(color(pVertex, pBinormal, 3)) / 255.f;
+        break;
+      }
+      for (uint32_t bone = 0; bone < 4; ++bone) {
+        // Unused indices name the first bone.
+        const uint32_t reg = registers[bone < bonesPerVertex ? bone : 0];
+        if (reg % 3 != 0 || reg + 3 > boneRegisters) {
+          return reject("a bone index does not name a bone");
+        }
+        vertex.bones[bone] = uint8_t(reg / 3);
+        minRegister = std::min(minRegister, reg);
+        maxRegister = std::max(maxRegister, reg);
+      }
+      // The weights are rounded to bytes, so they can add up to a little more than one and leave the last bone, which
+      // takes the rest, a negative weight.
+      const float sum = weights[0] + weights[1] + weights[2];
+      if (sum > 1.f) {
+        for (float& weight : weights) {
+          weight /= sum;
+        }
+      }
+      std::memcpy(vertex.weights, weights, sizeof(weights));
+    }
+
+    DxvkBufferCreateInfo info;
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                 VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+    info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+    info.access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+    info.size = align(VkDeviceSize(vertices.size()) * sizeof(BlendVertex), CACHE_LINE_SIZE);
+    // Small meshes are skinned on the CPU (RtxGeometryUtils::dispatchSkinning), which reads them.
+    constexpr uint32_t kMaxCpuVertices = 256;
+    const VkMemoryPropertyFlags memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+      (vertexCount <= kMaxCpuVertices ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    mesh.buffer = m_parent->GetDXVKDevice()->createBuffer(info, memory, DxvkMemoryStats::Category::RTXBuffer, "Blend mesh");
+    if (mesh.buffer == nullptr || mesh.buffer->mapPtr(0) == nullptr) {
+      return reject("no memory for its vertices");
+    }
+    std::memcpy(mesh.buffer->mapPtr(0), vertices.data(), vertices.size() * sizeof(BlendVertex));
+    mesh.bonesPerVertex = bonesPerVertex;
+    mesh.minBone = minRegister / 3;
+    mesh.maxBone = maxRegister / 3;
+    return mesh;
+  }
+
+  const D3D9Rtx::BlendMesh* D3D9Rtx::prepareShaderBlend(const VertexContext vertexContext[caps::MaxStreams], const int64_t firstVertex,
+                                                        const uint32_t vertexCount, SkinningData& skinning) {
+#if REMIX_D3D9_FRONTEND
+    // The bones move the vertices inside the object, so the object needs one matrix that places it.
+    if (!WorldSpaceCapture::blendXRayBones() || !m_worldSpaceDraw.active || m_worldSpaceDraw.patches.empty() ||
+        m_worldSpaceDraw.deferSubmission || m_worldSpaceDraw.eyeRelative || !m_worldSpaceDraw.objectToWorld.has_value() ||
+        !m_parent->UseProgrammableVS() || !useVertexCapture() || d3d9State().vertexShader == nullptr) {
+      return nullptr;
+    }
+    const DxsoCtab::Constant* pBones = findCtabConstant(d3d9State().vertexShader->GetCommonShader()->GetCtabConstants(), kXRayBones);
+    constexpr uint32_t kFloatRegisterSet = 2;
+    if (pBones == nullptr || pBones->registerSet != kFloatRegisterSet || pBones->registerIndex >= caps::MaxFloatConstantsVS) {
+      return nullptr;
+    }
+    // Replays of the game's draw, for the sky and terrain, and draws that are ray traced on their own keep the capture.
+    if (m_activeDrawCallState.testCategoryFlags(CATEGORIES_REQUIRE_DRAW_CALL_STATE) || perDrawMarked() ||
+        (m_parent->m_vsShaderMasks.samplerMask & m_parent->m_activeTextures) != 0) {
+      return nullptr;
+    }
+    const VertexContext& stream = vertexContext[0];
+    if (stream.pVBO == nullptr || dynamicBuffer(*stream.pVBO, true)) {
+      return nullptr;
+    }
+
+    const uint32_t boneRegisters = std::min<uint32_t>(pBones->registerCount, caps::MaxFloatConstantsVS - pBones->registerIndex);
+    const uint64_t parts[7] = { stream.pVBO->remixResourceId, stream.pVBO->remixContentVersion, stream.offset, stream.stride,
+                                uint64_t(firstVertex), (uint64_t(boneRegisters) << 32) | vertexCount,
+                                d3d9State().vertexDecl->GetRemixElementsHash() };
+    const XXH64_hash_t key = XXH3_64bits(parts, sizeof(parts));
+    auto found = m_blendMeshes.find(key);
+    if (found == m_blendMeshes.end()) {
+      found = m_blendMeshes.emplace(key, decodeBlendMesh(vertexContext, firstVertex, vertexCount, boneRegisters)).first;
+    }
+    BlendMesh& mesh = found->second;
+    mesh.lastUsedFrame = m_d3d9FrameIndex;
+    if (mesh.buffer == nullptr) {
+      return nullptr;
+    }
+
+    skinning.pBoneMatrices.resize(mesh.maxBone + 1);
+    for (uint32_t bone = mesh.minBone; bone <= mesh.maxBone; ++bone) {
+      const Vector4* const pRows = &d3d9State().vsConsts.fConsts[pBones->registerIndex + bone * 3];
+      Matrix4& matrix = skinning.pBoneMatrices[bone];
+      for (uint32_t column = 0; column < 4; ++column) {
+        matrix[column] = Vector4(pRows[0][column], pRows[1][column], pRows[2][column], column == 3 ? 1.f : 0.f);
+      }
+    }
+    if (!translator::bonesFinite(&skinning.pBoneMatrices[mesh.minBone], mesh.maxBone - mesh.minBone + 1)) {
+      return nullptr;
+    }
+    // A single bone becomes part of the object's matrix, which must have an inverse. The engine hides a part of a model
+    // by scaling its bone to nothing.
+    if (mesh.minBone == mesh.maxBone && !(std::abs(determinant(skinning.pBoneMatrices[mesh.minBone])) > 1e-9)) {
+      return nullptr;
+    }
+    skinning.minBoneIndex = mesh.minBone;
+    skinning.numBones = mesh.maxBone + 1;
+    skinning.numBonesPerVertex = mesh.bonesPerVertex;
+    skinning.computeHash();
+    return &mesh;
+#else
+    return nullptr;
+#endif
   }
 
   bool D3D9Rtx::verticesInRange(const VertexContext vertexContext[caps::MaxStreams], int64_t firstVertex, uint32_t vertexCount) const {
@@ -2574,7 +3167,10 @@ namespace dxvk {
           const uint32_t kMinSizeToClone = 512;
 
           // Check if buffer is actualy a d3d9 orphan
-          const bool isOrphan = !(ctx.buffer.getSliceHandle() == ctx.mappedSlice);
+          // Taken here, not for every draw: most draws are reused, and a slice counts a reference.
+          const DxvkBufferSlice buffer = ctx.pVBO != nullptr ? ctx.pVBO->GetBufferSlice<D3D9_COMMON_BUFFER_TYPE_MAPPING>()
+            : ctx.pUserBuffer != nullptr ? *ctx.pUserBuffer : DxvkBufferSlice();
+          const bool isOrphan = !(buffer.getSliceHandle() == ctx.mappedSlice);
           const bool canUseBuffer = ctx.canUseBuffer && m_forceGeometryCopy == false;
 
           if (canUseBuffer && !isOrphan && availableBytes == numVertexBytes) {
@@ -2582,12 +3178,12 @@ namespace dxvk {
             if (ctx.pVBO != nullptr && ctx.pVBO->NeedsUpload())
               m_parent->FlushBuffer(ctx.pVBO);
 
-            streamCopies[element.Stream] = ctx.buffer.subSlice(vertexOffset, numVertexBytes);
+            streamCopies[element.Stream] = buffer.subSlice(vertexOffset, numVertexBytes);
           } else if (canUseBuffer && numVertexBytes > kMinSizeToClone && availableBytes == numVertexBytes) {
             // Create a clone for the orphaned physical slice
-            auto clone = ctx.buffer.buffer()->clone();
+            auto clone = buffer.buffer()->clone();
             clone->rename(ctx.mappedSlice);
-            streamCopies[element.Stream] = DxvkBufferSlice(clone, ctx.buffer.offset() + vertexOffset, numVertexBytes);
+            streamCopies[element.Stream] = DxvkBufferSlice(clone, buffer.offset() + vertexOffset, numVertexBytes);
           } else {
             streamCopies[element.Stream] = m_rtStagingData.alloc(CACHE_LINE_SIZE, numVertexBytes);
 
@@ -2608,6 +3204,16 @@ namespace dxvk {
   }
 
   bool D3D9Rtx::processRenderState(XXH64_hash_t meshKey) {
+    processTransforms(meshKey);
+    // Process textures
+    if (m_parent->UseProgrammablePS()) {
+      return processTextures<false>();
+    } else {
+      return processTextures<true>();
+    }
+  }
+
+  void D3D9Rtx::processTransforms(XXH64_hash_t meshKey) {
     DrawCallTransforms& transformData = m_activeDrawCallState.transformData;
 
     // When games use vertex shaders, the object to world transforms can be unreliable, and so we can ignore them.
@@ -2634,13 +3240,6 @@ namespace dxvk {
 
     // Stencil state is important to Remix
     m_activeDrawCallState.stencilEnabled = d3d9State().renderStates[D3DRS_STENCILENABLE];
-
-    // Process textures
-    if (m_parent->UseProgrammablePS()) {
-      return processTextures<false>();
-    } else {
-      return processTextures<true>();
-    }
   }
 
   void D3D9Rtx::updateClipPlanes() {
@@ -2817,13 +3416,26 @@ namespace dxvk {
                                    offscreenScene ? "ray traced as the scene" : "raster"));
         }
         if (!offscreenScene) {
+          // A menu can be drawn into the scene target before the game copies that to the screen. The ray traced image goes
+          // in first, or the later copy would trigger the injection and cover the menu.
+          if (preTransformedVerticesIsUI() && worldSpaceCaptureEnabled() && WorldSpaceCapture::singleSceneTarget() &&
+              m_offscreenSceneTarget != nullptr && d3d9State().vertexDecl != nullptr &&
+              d3d9State().vertexDecl->TestFlag(D3D9VertexDeclFlag::HasPositionT) &&
+              d3d9State().renderTargets[kRenderTargetIndex]->GetCommonTexture()->GetImage() == m_offscreenSceneTarget) {
+            ++m_uiTrace.after;
+            return { RtxGeometryStatus::Rasterized, true };
+          }
           ONCE(Logger::info("[RTX-Compatibility-Info] Found a draw call to a non-primary, non-raytraced render target. Falling back to rasterization"));
           return { RtxGeometryStatus::Rasterized, false };
         }
         // Only depth-tested geometry makes a target the scene. A flat screen pass into a scene-sized target, such as a
         // fade or a copy, would otherwise let the next read of it inject before any scene geometry was drawn.
-        if (d3d9State().renderStates[D3DRS_ZENABLE]) {
-          m_offscreenSceneTarget = d3d9State().renderTargets[kRenderTargetIndex]->GetCommonTexture()->GetImage();
+        // With rtx.worldSpaceCapture.singleSceneTarget, a later target such as a distortion buffer does not replace it.
+        const Rc<DxvkImage> target = d3d9State().renderTargets[kRenderTargetIndex]->GetCommonTexture()->GetImage();
+        const bool otherTarget = worldSpaceCaptureEnabled() && WorldSpaceCapture::singleSceneTarget() &&
+          m_frameSceneTarget != nullptr && target.ptr() != m_frameSceneTarget;
+        if (d3d9State().renderStates[D3DRS_ZENABLE] && !otherTarget) {
+          m_offscreenSceneTarget = target;
         }
       }
     }
@@ -2861,7 +3473,13 @@ namespace dxvk {
     // TODO(REMIX-760): Support reverse engineering pre-transformed vertices
     if (d3d9State().vertexDecl != nullptr) {
       if (d3d9State().vertexDecl->TestFlag(D3D9VertexDeclFlag::HasPositionT)) {
-        if (preTransformedVerticesIsUI()) {
+        // With rtx.worldSpaceCapture.singleSceneTarget the frame's scene target is known. A screen-space draw before the
+        // scene, or into another target, is not the UI, and injecting on it would lose the ray traced frame.
+        const bool sceneTargetKnown = worldSpaceCaptureEnabled() && WorldSpaceCapture::singleSceneTarget();
+        const bool afterScene = m_frameSceneTarget != nullptr &&
+          d3d9State().renderTargets[kRenderTargetIndex]->GetCommonTexture()->GetImage().ptr() == m_frameSceneTarget;
+        ++(afterScene ? m_uiTrace.after : m_frameSceneTarget != nullptr ? m_uiTrace.otherTarget : m_uiTrace.before);
+        if (preTransformedVerticesIsUI() && (!sceneTargetKnown || afterScene)) {
           return { RtxGeometryStatus::Rasterized, true };
         } else {
           ONCE(Logger::info("[RTX-Compatibility-Info] Skipped drawcall, using pre-transformed vertices which isn't currently supported."));
@@ -2876,6 +3494,23 @@ namespace dxvk {
         !checkBoundTextureCategory(RtxOptions::skyBoxTextures()) &&
         findCtabMatrix(d3d9State().vertexShader->GetCommonShader()->GetCtabConstants(), WorldSpaceCapture::worldToViewConstant()) == nullptr) {
       return { RtxGeometryStatus::Rasterized, false };
+    }
+
+    if (worldSpaceCaptureEnabled() && WorldSpaceCapture::singleSceneTarget() && m_parent->UseProgrammableVS()) {
+      const DxvkImage* pTarget = d3d9State().renderTargets[kRenderTargetIndex]->GetCommonTexture()->GetImage().ptr();
+      if (m_frameSceneTarget == nullptr && d3d9State().renderStates[D3DRS_ZENABLE]) {
+        m_frameSceneTarget = pTarget;
+        D3D9Surface* pDepth = d3d9State().depthStencil.ptr();
+        m_frameSceneDepth = pDepth != nullptr ? pDepth->GetCommonTexture()->GetImage().ptr() : nullptr;
+      } else if (m_frameSceneTarget != nullptr && pTarget != m_frameSceneTarget) {
+        return { RtxGeometryStatus::Rasterized, false };
+      }
+      // A scene target of the back buffer's size passes for the back buffer above. The game copies it to the screen and
+      // draws its UI after that, so the ray traced image goes into it before the copy, as with other offscreen scenes.
+      if (WorldSpaceCapture::offscreenScene() && pTarget == m_frameSceneTarget &&
+          !d3d9State().renderTargets[kRenderTargetIndex]->GetCommonTexture()->Desc()->IsBackBuffer) {
+        m_offscreenSceneTarget = d3d9State().renderTargets[kRenderTargetIndex]->GetCommonTexture()->GetImage();
+      }
     }
 
     return { RtxGeometryStatus::RayTraced, false };
@@ -2928,7 +3563,7 @@ namespace dxvk {
   // Caches the texture category lists per texture hash, rebuilt when any option value changes.
   const D3D9Rtx::TextureListInfo* D3D9Rtx::getTextureListInfo(const XXH64_hash_t& textureHash) {
     // Any option value change bumps the generation (after the new value is in place): rebuild lazily.
-    const uint64_t generation = g_rtxOptionResolveGeneration.load(std::memory_order_acquire);
+    const uint64_t generation = g_rtxOptionDrawGeneration.load(std::memory_order_acquire);
     if (generation != m_textureListCacheGeneration) {
       if (!m_textureListCache.empty()) {
         m_textureListCache.clear();
@@ -3076,15 +3711,22 @@ namespace dxvk {
       }
     }
 
+    prepareEffectDepth();
+
     // RTX was injected => treat everything else as rasterized,
     // unless this draw targets a raytraced render target (e.g. render-to-texture
     // in games that draw UI before 3D content).
     if (m_rtxInjectTriggered) {
+      ++m_uiTrace.injected;
       traceDrawAfterInject();
 
       // Depth-tested geometry that reads the injected scene target while drawing into another scene-sized target shows
       // that the injected target was a prepass buffer, and the real scene follows.
-      notePrepassRead(m_injectedSceneTarget);
+      // After an injection for the scene's effects (prepareEffectDepth), the read is the game's own post process, which
+      // may leave the depth test on. Taking it for a prepass would keep the next frames from being injected there.
+      if (!m_effectDepthWritten) {
+        notePrepassRead(m_injectedSceneTarget);
+      }
       bool isRaytracedRenderTarget = false;
       if (RtxOptions::RaytracedRenderTarget::enable()) {
         D3D9CommonTexture* texture = GetCommonTexture(d3d9State().renderTargets[kRenderTargetIndex]->GetBaseTexture());
@@ -3111,7 +3753,9 @@ namespace dxvk {
         }
       }
       const auto& renderStates = d3d9State().renderStates;
-      const bool screenPass = renderStates[D3DRS_ZENABLE] == D3DZB_FALSE && !renderStates[D3DRS_ZWRITEENABLE];
+      // Some engines leave the depth test on for screen passes and let every pixel pass.
+      const bool noDepthTest = renderStates[D3DRS_ZENABLE] == D3DZB_FALSE || renderStates[D3DRS_ZFUNC] == D3DCMP_ALWAYS;
+      const bool screenPass = noDepthTest && !renderStates[D3DRS_ZWRITEENABLE];
       if (readsScene && !screenPass) {
         notePrepassRead(m_offscreenSceneTarget);
       }
@@ -3183,13 +3827,33 @@ namespace dxvk {
 
     // The packet we'll send to RtxContext with information about geometry
     RasterGeometry& geoData = m_activeDrawCallState.geometryData;
-    geoData = {};
-    m_activeDrawCallState.futureGeometryHashes = Future<GeometryHashes>();
-    m_activeDrawCallState.futureBoundingBox = Future<AxisAlignedBoundingBox>();
-    m_activeDrawCallState.futureSkinningData = Future<SkinningData>();
+    if (!m_drawGeometryClear) {
+      geoData = {};
+      m_activeDrawCallState.futureGeometryHashes = Future<GeometryHashes>();
+      m_activeDrawCallState.futureBoundingBox = Future<AxisAlignedBoundingBox>();
+      m_activeDrawCallState.futureSkinningData = Future<SkinningData>();
+    }
+    m_drawGeometryClear = false;
     geoData.cullMode = DecodeCullMode(D3DCULL(d3d9State().renderStates[D3DRS_CULLMODE]));
     geoData.frontFace = VK_FRONT_FACE_CLOCKWISE;
     geoData.topology = DecodeInputAssemblyState(drawContext.PrimitiveType).primitiveTopology;
+
+    bool transformsReady = false;
+#if REMIX_D3D9_FRONTEND
+    m_reuseKey = kEmptyHash;
+    m_drawReuse = DrawReuse::None;
+    m_reuseCheck = false;
+    if (canReuseDraws()) {
+      processTransforms(meshRangeKey(vertexContext, drawContext));
+      transformsReady = true;
+      PrepareDrawFlags reusedFlags = 0;
+      if (tryReuseDraw(indexContext, vertexContext, drawContext, reusedFlags)) {
+        // Nothing but the three values above was written, which every draw sets.
+        m_drawGeometryClear = true;
+        return reusedFlags;
+      }
+    }
+#endif
 
     // This can be negative!! 64-bit, so adding the minimum index cannot wrap around (verticesInRange checks the sum).
     int64_t firstVertex = drawContext.BaseVertexIndex;
@@ -3263,7 +3927,33 @@ namespace dxvk {
     // Fetch all the render state and send it to rtx context (textures, transforms, etc.)
     {
       const perf::ApiScope perfTexturesScope { perf::Api::D3D9Textures }; // [PerfApi] rtx.profile.detailedLogging
-      if (!processRenderState(worldSpaceCaptureEnabled() ? meshRangeKey(vertexContext, drawContext) : kEmptyHash)) {
+      const bool textured = transformsReady
+        ? (m_parent->UseProgrammablePS() ? processTextures<false>() : processTextures<true>())
+        : processRenderState(worldSpaceCaptureEnabled() ? meshRangeKey(vertexContext, drawContext) : kEmptyHash);
+      if (!textured) {
+        return prepareFlagsForIgnoredDraws;
+      }
+    }
+
+    // Particles drawn as volumes. This needs the draw's own texture and categories, which are set just above.
+    // processTextures lets their textures pass even when they are ignored, so the ignoring is done here.
+    if (ParticleVolumes::enable()) {
+      const bool collected = collectParticleVolumes(vertexContext, drawContext);
+      const bool ignored = m_activeDrawCallState.getCategoryFlags().test(InstanceCategories::Ignore);
+      if (ParticleVolumes::debugFrames() != 0 && vertexContext[0].stride == 24) {
+        // For the texture lists: every particle texture once per way it is drawn, and what became of it.
+        static fast_unordered_set seen;
+        const XXH64_hash_t hash = m_activeDrawCallState.materialData.getColorTexture().getImageHash();
+        const auto& rs = d3d9State().renderStates;
+        const uint64_t parts[] = { hash, rs[D3DRS_SRCBLEND], rs[D3DRS_DESTBLEND], uint64_t(collected), uint64_t(ignored),
+          d3d9State().pixelShader != nullptr ? d3d9State().pixelShader->GetCommonShader()->GetBytecodeHash() : 0 };
+        if (seen.size() < 1000 && seen.insert(XXH3_64bits(parts, sizeof(parts))).second) {
+          Logger::info(str::format("[ParticleVolumes] draw 0x", std::hex, hash, " ps ", parts[5], std::dec, " kind ", int(ParticleVolumes::classify(hash)),
+                                   collected ? " volume" : ignored ? " ignored" : " card", " triangles ", drawContext.PrimitiveCount,
+                                   " blend ", parts[1], "/", parts[2]));
+        }
+      }
+      if (collected || ignored) {
         return prepareFlagsForIgnoredDraws;
       }
     }
@@ -3401,7 +4091,7 @@ namespace dxvk {
         boneKey = XXH3_64bits(&d3d9State().vsConsts.fConsts[pBones->registerIndex], count * sizeof(Vector4));
       }
       const XXH64_hash_t rangeKey = meshRangeKey(vertexContext, drawContext);
-      const uint64_t meshParts[3] = { rangeKey, worldSpacePlaceKey(), boneKey };
+      const uint64_t meshParts[4] = { rangeKey, worldSpacePlaceKey(), boneKey, instanceConstantsKey(false) };
       const XXH64_hash_t meshKey = XXH3_64bits(meshParts, sizeof(meshParts));
       const auto& rs = d3d9State().renderStates;
       const bool normalLighting = WorldSpaceCapture::autoDetect() && d3d9State().pixelShader != nullptr &&
@@ -3421,7 +4111,10 @@ namespace dxvk {
         return PrepareDrawFlag::PreserveDrawCallAndItsState;
       }
       if (rangeKey != 0) {
-        m_worldSpaceSentMeshes.insert(meshKey);
+        m_worldSpaceSentMeshes.emplace(meshKey, true);
+#if REMIX_D3D9_FRONTEND
+        m_reuseDraw.meshKey = meshKey;
+#endif
       }
     }
 
@@ -3454,11 +4147,19 @@ namespace dxvk {
       buildGeometryHashMemoizationKey(geoData, vertexContext, indexContext, drawContext.StartIndex,
                                       vertexIndexOffset, maxOffsetedIndex);
 
+    // An animated model with bones Remix can read is skinned by Remix. The hashes and bounds are those of the game's
+    // vertices either way, so replacements match with and without it.
+    SkinningData shaderSkinning;
+    const BlendMesh* const pBlendMesh = prepareShaderBlend(vertexContext, firstVertex, geoData.vertexCount, shaderSkinning);
+    m_worldSpaceDraw.blended = pBlendMesh != nullptr;
+
     m_activeDrawCallState.futureGeometryHashes = computeHash(geoData, maxOffsetedIndex, geometryHashMemoizationKey);
     m_activeDrawCallState.futureBoundingBox = computeAxisAlignedBoundingBox(geoData);
     
     // Process skinning data
-    m_activeDrawCallState.futureSkinningData = processSkinning(geoData);
+    m_activeDrawCallState.futureSkinningData = pBlendMesh != nullptr ? Future<SkinningData>::ready(std::move(shaderSkinning))
+                                                                    : processSkinning(geoData);
+    m_activeDrawCallState.shaderSkinned = pBlendMesh != nullptr;
 
     // Hash material data
     m_activeDrawCallState.materialData.updateCachedHash();
@@ -3488,14 +4189,24 @@ namespace dxvk {
     // already has: the capture and its replay are skipped, and the frontend keeps the scene's geometry.
     bool captureSkipped = false;
 #if REMIX_D3D9_FRONTEND
+    m_worldSpaceDraw.blendObjectToWorld = m_worldSpaceDraw.objectToWorld.value_or(Matrix4());
     if (m_activeDrawCallState.worldSpaceCaptured) {
       const XXH64_hash_t inputs = captureInputsKey(indexContext, vertexContext, drawContext);
       if (inputs != kEmptyHash) {
-        const uint64_t slotParts[2] = { meshRangeKey(vertexContext, drawContext), d3d9State().vertexShader->GetCommonShader()->GetBytecodeHash() };
+        const uint64_t slotParts[3] = { meshRangeKey(vertexContext, drawContext), d3d9State().vertexShader->GetCommonShader()->GetBytecodeHash(),
+                                        instanceConstantsKey(true) };
         const XXH64_hash_t slot = XXH3_64bits(slotParts, sizeof(slotParts));
         const auto previous = m_captureInputsPrevious.find(slot);
         captureSkipped = previous != m_captureInputsPrevious.end() && previous->second == inputs;
+        if (pBlendMesh != nullptr) {
+          const auto place = m_blendPlaces.find(slot);
+          captureSkipped = captureSkipped && place != m_blendPlaces.end();
+          m_worldSpaceDraw.blendObjectToWorld = captureSkipped ? place->second : *m_worldSpaceDraw.objectToWorld;
+          m_blendPlaces[slot] = m_worldSpaceDraw.blendObjectToWorld;
+        }
         m_captureInputsCurrent[slot] = inputs;
+        m_reuseDraw.captureSlot = slot;
+        m_reuseDraw.captureInputs = inputs;
         // The placement of a camera-relative draw does not tell where its lights stand.
         if (VertexColorLights::enable() && !m_worldSpaceDraw.eyeRelative) {
           scanVertexColorLights(slot, inputs, vertexContext, vertexIndexOffset);
@@ -3504,8 +4215,19 @@ namespace dxvk {
     }
 #endif
     m_activeDrawCallState.worldSpaceCaptureSkipped = captureSkipped;
+    m_activeDrawCallState.worldSpaceCaptureSlot = captureSkipped ? m_reuseDraw.captureSlot : 0;
     m_worldSpaceDraw.captureSkipped = captureSkipped;
-    if (needVertexCapture && !captureSkipped) {
+    if (pBlendMesh != nullptr) {
+      ++m_blendedDraws;
+      const DxvkBufferSlice vertices(pBlendMesh->buffer);
+      constexpr uint32_t kStride = sizeof(BlendVertex);
+      geoData.positionBuffer = RasterBuffer(vertices, offsetof(BlendVertex, position), kStride, VK_FORMAT_R32G32B32_SFLOAT);
+      geoData.normalBuffer = RasterBuffer(vertices, offsetof(BlendVertex, normal), kStride, VK_FORMAT_R32G32B32_SFLOAT);
+      geoData.texcoordBuffer = RasterBuffer(vertices, offsetof(BlendVertex, texcoord), kStride, VK_FORMAT_R32G32_SFLOAT);
+      geoData.blendWeightBuffer = RasterBuffer(vertices, offsetof(BlendVertex, weights), kStride, VK_FORMAT_R32G32B32_SFLOAT);
+      geoData.blendIndicesBuffer = RasterBuffer(vertices, offsetof(BlendVertex, bones), kStride, VK_FORMAT_R8G8B8A8_USCALED);
+      geoData.color0Buffer = RasterBuffer();
+    } else if (needVertexCapture && !captureSkipped) {
       const perf::ApiScope perfCaptureScope { perf::Api::D3D9VertexCapture }; // [PerfApi] rtx.profile.detailedLogging
       prepareVertexCapture(vertexIndexOffset);
     } else if (captureSkipped && m_worldSpaceDraw.active && !capturesOutputNormal(d3d9State().vertexShader->GetCommonShader())) {
@@ -3713,6 +4435,59 @@ namespace dxvk {
                              " |", textures.empty() ? std::string(" no textures") : textures));
   }
 
+  bool D3D9Rtx::takesUnlitVertexColor() const {
+    if (!WorldSpaceCapture::unlitVertexColorTint() || WorldSpaceCapture::captureVertexColor() || !m_worldSpaceDraw.active ||
+        m_worldSpaceDraw.vertexLightingResolved || d3d9State().vertexShader == nullptr) {
+      return false;
+    }
+    const D3D9CommonShader* pShader = d3d9State().vertexShader->GetCommonShader();
+    if (!pShader->GetCaptureInfo().analysis.outputConstants.isConstantFree(DxsoUsage::Color, 0)) {
+      return false;
+    }
+    const DxsoIsgn& inputs = pShader->GetIsgn();
+    for (uint32_t i = 0; i < inputs.elemCount; ++i) {
+      if (inputs.elems[i].semantic.usage == DxsoUsage::Color && inputs.elems[i].semantic.usageIndex == 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void D3D9Rtx::prepareEffectDepth() {
+    if (m_effectDepthWritten || m_frameSceneDepth == nullptr || !WorldSpaceCapture::rayTracedDepthForEffects() ||
+        !worldSpaceCaptureEnabled() || !WorldSpaceCapture::singleSceneTarget() || !WorldSpaceCapture::offscreenScene() ||
+        !m_parent->UseProgrammableVS()) {
+      return;
+    }
+    const auto& renderStates = d3d9State().renderStates;
+    D3D9Surface* pTarget = d3d9State().renderTargets[kRenderTargetIndex].ptr();
+    D3D9Surface* pDepth = d3d9State().depthStencil.ptr();
+    if (!renderStates[D3DRS_ZENABLE] || renderStates[D3DRS_ZWRITEENABLE] || renderStates[D3DRS_ZFUNC] == D3DCMP_ALWAYS ||
+        pTarget == nullptr || pDepth == nullptr ||
+        (d3d9State().vertexDecl != nullptr && d3d9State().vertexDecl->TestFlag(D3D9VertexDeclFlag::HasPositionT)) ||
+        pTarget->GetCommonTexture()->Desc()->IsBackBuffer ||
+        pTarget->GetCommonTexture()->GetImage().ptr() == m_frameSceneTarget ||
+        pDepth->GetCommonTexture()->GetImage().ptr() != m_frameSceneDepth) {
+      return;
+    }
+    if (!m_rtxInjectTriggered) {
+      // Without an offscreen scene target the scene went to the back buffer, whose injection waits for the UI.
+      if (m_offscreenSceneTarget == nullptr || isRecentPrepassShape(*m_offscreenSceneTarget)) {
+        return;
+      }
+      m_sceneInjectTrigger = "an effect draw that tests against the scene's depth";
+      m_injectedSceneTarget = m_offscreenSceneTarget;
+      triggerInjectRTX(m_offscreenSceneTarget);
+      m_rtxInjectTriggered = true;
+      m_offscreenSceneTarget = nullptr;
+    }
+    m_effectDepthWritten = true;
+    m_parent->EmitCs([cView = pDepth->GetDepthStencilView(),
+                      cLayout = pDepth->GetDepthStencilLayout(true, false)](DxvkContext* ctx) {
+      static_cast<RtxContext*>(ctx)->writeRaytracedDepth(cView, cLayout);
+    });
+  }
+
   void D3D9Rtx::triggerInjectRTX(const Rc<DxvkImage>& targetImage) {
     // Flush any pending game and RTX work
     m_parent->Flush();
@@ -3745,10 +4520,13 @@ namespace dxvk {
       // hash futures are dropped unread (the workers still run them and release their buffer references). Only the per-draw parts
       // are cleared: the rest of the state carries across draws (the clip plane is recomputed only when
       // DirtyClipPlanes is set), so resetting all of it lost an enabled user clip plane for every later draw.
-      m_activeDrawCallState.geometryData = RasterGeometry();
-      m_activeDrawCallState.futureGeometryHashes = Future<GeometryHashes>();
-      m_activeDrawCallState.futureBoundingBox = Future<AxisAlignedBoundingBox>();
-      m_activeDrawCallState.futureSkinningData = Future<SkinningData>();
+      if (!m_drawGeometryClear) {
+        m_activeDrawCallState.geometryData = RasterGeometry();
+        m_activeDrawCallState.futureGeometryHashes = Future<GeometryHashes>();
+        m_activeDrawCallState.futureBoundingBox = Future<AxisAlignedBoundingBox>();
+        m_activeDrawCallState.futureSkinningData = Future<SkinningData>();
+        m_drawGeometryClear = true;
+      }
       return;
     }
     const perf::ApiScope perfCommitScope { perf::Api::D3D9Commit }; // [PerfApi] rtx.profile.detailedLogging
@@ -3791,6 +4569,10 @@ namespace dxvk {
       // A skipped capture has nothing to replay into.
       if (!m_worldSpaceDraw.captureSkipped) {
         worldSpacePatches = std::move(m_worldSpaceDraw.patches);
+      }
+      // A blended draw has no captured vertices, so there is nothing to replay for it either.
+      if (m_worldSpaceDraw.blended) {
+        worldSpacePatches.clear();
       }
       capturedVertices = m_worldSpaceDraw.capturedVertices;
       m_worldSpaceDraw = WorldSpaceCaptureDraw();
@@ -4174,20 +4956,142 @@ namespace dxvk {
     return stage;
   }
 
+  XXH64_hash_t D3D9Rtx::instanceConstantsKey(bool singleOnly) {
+    if (d3d9State().vertexShader == nullptr) {
+      return kEmptyHash;
+    }
+    const uint64_t optionGeneration = g_rtxOptionDrawGeneration.load(std::memory_order_acquire);
+    if (m_worldSpaceNames.instanceGeneration != optionGeneration) {
+      m_worldSpaceNames.instanceGeneration = optionGeneration;
+      if (m_worldSpaceNames.instanceSource != WorldSpaceCapture::instanceConstants()) {
+        m_worldSpaceNames.instanceSource = WorldSpaceCapture::instanceConstants();
+        m_worldSpaceNames.instance = splitNameList(m_worldSpaceNames.instanceSource);
+      }
+    }
+    if (m_worldSpaceNames.instanceSource.empty()) {
+      return kEmptyHash;
+    }
+    XXH64_hash_t key = kEmptyHash;
+    const D3D9CommonShader& shader = *d3d9State().vertexShader->GetCommonShader();
+    for (const std::string& name : m_worldSpaceNames.instance) {
+      const DxsoCtab::Constant* pConstant = findShaderConstant(shader, name);
+      constexpr uint32_t kFloatRegisterSet = 2;
+      if (pConstant != nullptr && pConstant->registerSet == kFloatRegisterSet &&
+          !(singleOnly && pConstant->registerCount > 4) &&
+          pConstant->registerIndex + pConstant->registerCount <= caps::MaxFloatConstantsVS) {
+        key = XXH3_64bits_withSeed(&d3d9State().vsConsts.fConsts[pConstant->registerIndex],
+                                   pConstant->registerCount * sizeof(Vector4), key);
+      }
+    }
+    return key;
+  }
+
+  bool D3D9Rtx::resolveInstancePlaces() {
+    m_instancePlacement = Matrix4();
+    m_instancePlaces.clear();
+    if (m_worldSpaceNames.instanceGeneration != g_rtxOptionDrawGeneration.load(std::memory_order_acquire)) {
+      instanceConstantsKey(false);  // refreshes the name list
+    }
+    if (d3d9State().vertexShader == nullptr || m_worldSpaceNames.instanceSource.empty()) {
+      return false;
+    }
+    const D3D9CommonShader& shader = *d3d9State().vertexShader->GetCommonShader();
+    const auto& registers = d3d9State().vsConsts.fConsts;
+    for (const std::string& name : m_worldSpaceNames.instance) {
+      const DxsoCtab::Constant* pConstant = findShaderConstant(shader, name);
+      constexpr uint32_t kFloatRegisterSet = 2;
+      if (pConstant == nullptr || pConstant->registerSet != kFloatRegisterSet ||
+          pConstant->registerIndex + pConstant->registerCount > caps::MaxFloatConstantsVS) {
+        continue;
+      }
+      if (pConstant->registerCount <= 4) {
+        const Matrix4 transform = loadConstantMatrix(d3d9State().vsConsts, *pConstant);
+        if (pConstant->isMatrix() && isAffineTransform(transform)) {
+          m_instancePlacement = transform;
+          return true;
+        }
+        continue;
+      }
+      // Records of four registers: three rows of a transform, with the translation in w, and the copy's data.
+      for (uint32_t row = 0; row + 4 <= pConstant->registerCount; row += 4) {
+        const Vector4* pRows = &registers[pConstant->registerIndex + row];
+        const Vector4 place(pRows[0].w, pRows[1].w, pRows[2].w, 1.f);
+        if (!std::isfinite(place.x) || !std::isfinite(place.y) || !std::isfinite(place.z)) {
+          m_instancePlaces.clear();
+          return false;
+        }
+        m_instancePlaces.emplace_back(pConstant->registerIndex + row, place);
+      }
+      return !m_instancePlaces.empty();
+    }
+    return false;
+  }
+
+  void D3D9Rtx::applyDetailTexture() {
+    if (!m_worldSpaceDraw.active || d3d9State().pixelShader == nullptr || d3d9State().vertexShader == nullptr ||
+        WorldSpaceCapture::detailSamplers().empty() || WorldSpaceCapture::detailScaleConstants().empty()) {
+      return;
+    }
+    if (m_worldSpaceNames.detailSource != WorldSpaceCapture::detailSamplers()) {
+      m_worldSpaceNames.detailSource = WorldSpaceCapture::detailSamplers();
+      m_worldSpaceNames.detail = splitNameList(m_worldSpaceNames.detailSource);
+    }
+    if (m_worldSpaceNames.detailScaleSource != WorldSpaceCapture::detailScaleConstants()) {
+      m_worldSpaceNames.detailScaleSource = WorldSpaceCapture::detailScaleConstants();
+      m_worldSpaceNames.detailScale = splitNameList(m_worldSpaceNames.detailScaleSource);
+    }
+    float scale = 0.f;
+    for (const std::string& name : m_worldSpaceNames.detailScale) {
+      const DxsoCtab::Constant* pConstant = findCtabConstant(d3d9State().vertexShader->GetCommonShader()->GetCtabConstants(), name);
+      constexpr uint32_t kFloatRegisterSet = 2;
+      if (pConstant != nullptr && pConstant->registerSet == kFloatRegisterSet && pConstant->registerIndex < caps::MaxFloatConstantsVS) {
+        scale = d3d9State().vsConsts.fConsts[pConstant->registerIndex].x;
+        break;
+      }
+    }
+    if (!(scale > 0.f)) {
+      return;
+    }
+    for (const std::string& name : m_worldSpaceNames.detail) {
+      const DxsoCtab::Constant* pSampler = findCtabConstant(d3d9State().pixelShader->GetCommonShader()->GetCtabConstants(), name);
+      constexpr uint32_t kSamplerRegisterSet = 3;
+      if (pSampler == nullptr || pSampler->registerSet != kSamplerRegisterSet || pSampler->registerIndex >= caps::TextureStageCount ||
+          d3d9State().textures[pSampler->registerIndex] == nullptr) {
+        continue;
+      }
+      D3D9CommonTexture* pTexture = GetCommonTexture(d3d9State().textures[pSampler->registerIndex]);
+      if (pTexture->GetType() != D3DRTYPE_TEXTURE || pTexture->GetImage()->getHash() == kEmptyHash) {
+        continue;
+      }
+      // Read with the albedo texture's sampler, so it takes no binding slot and no sampler of its own.
+      auto& material = m_activeDrawCallState.materialData;
+      material.setColorTexture(1, TextureRef(pTexture->GetSampleView(false)), nullptr, 0);
+      material.detailTextureScale = scale;
+      return;
+    }
+  }
+
   D3D9Rtx::PbrStages D3D9Rtx::findPbrStages() {
     if ((WorldSpaceCapture::normalSamplers().empty() && WorldSpaceCapture::glossSamplers().empty() &&
-         WorldSpaceCapture::emissiveSamplers().empty()) || d3d9State().pixelShader == nullptr) {
+         WorldSpaceCapture::emissiveSamplers().empty() && WorldSpaceCapture::displaySamplers().empty()) ||
+        d3d9State().pixelShader == nullptr) {
       return PbrStages {};
     }
     if (m_worldSpaceNames.normalSource != WorldSpaceCapture::normalSamplers() ||
         m_worldSpaceNames.glossSource != WorldSpaceCapture::glossSamplers() ||
-        m_worldSpaceNames.emissiveSource != WorldSpaceCapture::emissiveSamplers()) {
+        m_worldSpaceNames.emissiveSource != WorldSpaceCapture::emissiveSamplers() ||
+        m_worldSpaceNames.displaySource != WorldSpaceCapture::displaySamplers() ||
+        m_worldSpaceNames.displayLevelSource != WorldSpaceCapture::displayLevelConstants()) {
       m_worldSpaceNames.normalSource = WorldSpaceCapture::normalSamplers();
       m_worldSpaceNames.normal = splitNameList(m_worldSpaceNames.normalSource);
       m_worldSpaceNames.glossSource = WorldSpaceCapture::glossSamplers();
       m_worldSpaceNames.gloss = splitNameList(m_worldSpaceNames.glossSource);
       m_worldSpaceNames.emissiveSource = WorldSpaceCapture::emissiveSamplers();
       m_worldSpaceNames.emissive = splitNameList(m_worldSpaceNames.emissiveSource);
+      m_worldSpaceNames.displaySource = WorldSpaceCapture::displaySamplers();
+      m_worldSpaceNames.display = splitNameList(m_worldSpaceNames.displaySource);
+      m_worldSpaceNames.displayLevelSource = WorldSpaceCapture::displayLevelConstants();
+      m_worldSpaceNames.displayLevel = splitNameList(m_worldSpaceNames.displayLevelSource);
       m_pbrStages.clear();
     }
     const D3D9CommonShader* pShader = d3d9State().pixelShader->GetCommonShader();
@@ -4199,6 +5103,15 @@ namespace dxvk {
     stages.normal = findSamplerStage(pShader->GetCtabConstants(), m_worldSpaceNames.normal);
     stages.gloss = findSamplerStage(pShader->GetCtabConstants(), m_worldSpaceNames.gloss);
     stages.emissive = findSamplerStage(pShader->GetCtabConstants(), m_worldSpaceNames.emissive);
+    stages.display = findSamplerStage(pShader->GetCtabConstants(), m_worldSpaceNames.display);
+    for (const std::string& name : m_worldSpaceNames.displayLevel) {
+      constexpr uint32_t kFloatRegisterSet = 2;
+      const DxsoCtab::Constant* pConstant = findCtabConstant(pShader->GetCtabConstants(), name);
+      if (pConstant != nullptr && pConstant->registerSet == kFloatRegisterSet && pConstant->registerIndex < caps::MaxFloatConstantsPS) {
+        stages.displayLevel = pConstant->registerIndex;
+        break;
+      }
+    }
     m_pbrStages.emplace(pShader->GetBytecodeHash(), stages);
     return stages;
   }
@@ -4623,6 +5536,42 @@ namespace dxvk {
       const bool srgb = d3d9State().samplerStates[stages.emissive][D3DSAMP_SRGBTEXTURE] & 0x1;
       material.emissiveTexture = TextureRef(pEmissive->GetSampleView(srgb));
       material.emissiveIntensity = WorldSpaceCapture::emissiveIntensity();
+    }
+    applyDisplay(stages);
+  }
+
+  void D3D9Rtx::applyDisplay(const PbrStages& stages) {
+    if (stages.display == kNoAlbedoStage || !m_worldSpaceDraw.active || d3d9State().textures[stages.display] == nullptr) {
+      return;
+    }
+    float on = 1.f;
+    float brightness = 1.f;
+    if (stages.displayLevel != kNoAlbedoStage) {
+      const Vector4& level = d3d9State().psConsts.fConsts[stages.displayLevel];
+      on = std::clamp(level.x, 0.f, 1.f);
+      brightness = std::max(level.z, 0.f);
+    }
+    const bool srgb = d3d9State().samplerStates[stages.display][D3DSAMP_SRGBTEXTURE] & 0x1;
+    LegacyMaterialData& material = m_activeDrawCallState.materialData;
+    const TextureRef picture(GetCommonTexture(d3d9State().textures[stages.display])->GetSampleView(srgb));
+    material.setColorTexture(0, picture, material.getSampler(), material.getColorTextureSlot(0));
+    material.emissiveTexture = picture;
+    // The game blends the screen over the glass by this level, squared for the picture itself.
+    const float level = on * brightness;
+    material.emissiveIntensity = WorldSpaceCapture::displayIntensity() * brightness * level;
+    material.isDisplay = true;
+    // The texture factor gives the opacity, which the picture does not hold. Its color tints the emitted light too.
+    const uint32_t opacity = level > 0.5f ? 255u : uint32_t(level * 2.f * 255.f + 0.5f);
+    material.tFactor = (opacity << 24) | 0x00ffffffu;
+    material.textureColorArg1Source = RtTextureArgSource::Texture;
+    material.textureColorArg2Source = RtTextureArgSource::None;
+    material.textureColorOperation = DxvkRtTextureOperation::Modulate;
+    material.textureAlphaArg1Source = RtTextureArgSource::TFactor;
+    material.textureAlphaArg2Source = RtTextureArgSource::None;
+    material.textureAlphaOperation = DxvkRtTextureOperation::SelectArg1;
+    if (opacity == 255u) {
+      material.blendMode.enableBlending = false;
+      material.alphaTestEnabled = false;
     }
   }
 
@@ -5500,6 +6449,12 @@ namespace dxvk {
         // ColorTexture2 is optional and currently only used as RayPortal material, the material type will be checked in the submitDrawState.
         // So we don't use it to check valid drawcall or not here.
         if (pTexInfo->GetImage()->getHash() == kEmptyHash) {
+          // A sky box drawn with cube maps, which have no hash. The sky is rasterized with the game's own shaders, so the
+          // draw needs no color texture. Its depth range is what makes it a sky (rtx.skyMinZThreshold).
+          if (!FixedFunction && pTexInfo->GetType() == D3DRTYPE_CUBETEXTURE &&
+              d3d9State().viewport.MinZ >= RtxOptions::skyMinZThreshold()) {
+            break;
+          }
           ONCE(Logger::info("[RTX-Compatibility-Info] Texture 0 without valid hash detected, skipping drawcall."));
           return false;
         }
@@ -5563,19 +6518,23 @@ namespace dxvk {
         : pPixelShader != nullptr ? pPixelShader->GetTextureModulationScale() : 0;
       const auto& outputs = d3d9State().vertexShader->GetCommonShader()->GetOsgn();
       bool vertexColor = false;
-      if (WorldSpaceCapture::captureVertexColor() || (WorldSpaceCapture::recoverLitMaterials() && base.valid && base.vertexColor)) {
+      const bool unlitVertexColor = takesUnlitVertexColor();
+      if (WorldSpaceCapture::captureVertexColor() || unlitVertexColor ||
+          (WorldSpaceCapture::recoverLitMaterials() && base.valid && base.vertexColor)) {
         for (uint32_t i = 0; i < outputs.elemCount; ++i) {
           vertexColor |= outputs.elems[i].semantic.usage == DxsoUsage::Color && outputs.elems[i].semantic.usageIndex == 0;
         }
       }
       if (base.valid) { vertexColor &= base.vertexColor; }
-      if (WorldSpaceCapture::recoverLitMaterials() && base.valid && vertexColor) { material.isVertexColorBakedLighting = false; }
+      if ((WorldSpaceCapture::recoverLitMaterials() && base.valid && vertexColor) || unlitVertexColor) {
+        material.isVertexColorBakedLighting = false;
+      }
       material.textureColorArg1Source = RtTextureArgSource::Texture;
       material.textureColorArg2Source = vertexColor ? RtTextureArgSource::VertexColor0 : RtTextureArgSource::None;
       material.textureColorOperation = scale == 4 ? DxvkRtTextureOperation::Modulate4x
         : scale == 2 ? DxvkRtTextureOperation::Modulate2x : DxvkRtTextureOperation::Modulate;
       // A recovered RGB product does not establish opacity. Some COLOR0 outputs have no alpha component.
-      const bool vertexAlpha = !base.valid && scale && vertexColor;
+      const bool vertexAlpha = !base.valid && scale && vertexColor && !unlitVertexColor;
       material.textureAlphaArg1Source = RtTextureArgSource::Texture;
       material.textureAlphaArg2Source = vertexAlpha ? RtTextureArgSource::VertexColor0 : RtTextureArgSource::None;
       material.textureAlphaOperation = vertexAlpha ? DxvkRtTextureOperation::Modulate : DxvkRtTextureOperation::SelectArg1;
@@ -5583,12 +6542,36 @@ namespace dxvk {
         m_worldSpaceDraw = WorldSpaceCaptureDraw();
         return false;
       }
+      const auto& renderStates = d3d9State().renderStates;
+      const uint32_t cutoutAlpha = WorldSpaceCapture::blendedCutoutAlpha();
+      const bool blendedAlphaTest = material.alphaTestEnabled && !vertexAlpha &&
+        renderStates[D3DRS_ALPHABLENDENABLE] && renderStates[D3DRS_ZWRITEENABLE] && renderStates[D3DRS_ZENABLE] &&
+        renderStates[D3DRS_SRCBLEND] == D3DBLEND_SRCALPHA && renderStates[D3DRS_DESTBLEND] == D3DBLEND_INVSRCALPHA &&
+        (material.alphaTestCompareOp == VK_COMPARE_OP_GREATER_OR_EQUAL || material.alphaTestCompareOp == VK_COMPARE_OP_GREATER);
+      const bool blendedCutout = cutoutAlpha != 0 && blendedAlphaTest;
+      material.isBlendedCutout = blendedAlphaTest && !blendedCutout;
+      if (blendedCutout) {
+        material.blendMode.enableBlending = false;
+        material.alphaTestReferenceValue = uint8_t(std::max<uint32_t>(material.alphaTestReferenceValue, std::min(cutoutAlpha, 255u)));
+      }
+      if (WorldSpaceCapture::solidWithoutTransparentTexels() && material.alphaTestEnabled && !vertexAlpha &&
+          (blendedCutout || !renderStates[D3DRS_ALPHABLENDENABLE]) && !autoMaterialWithoutColor && firstStage < d3d9State().textures.size()) {
+        const D3D9CommonTexture* pTexture = GetCommonTexture(d3d9State().textures[firstStage]);
+        const uint32_t lowest = pTexture != nullptr ? pTexture->GetLowestAlpha() : 0;
+        const uint32_t reference = material.alphaTestReferenceValue;
+        if (lowest != 0 && ((material.alphaTestCompareOp == VK_COMPARE_OP_GREATER_OR_EQUAL && lowest >= reference) ||
+                            (material.alphaTestCompareOp == VK_COMPARE_OP_GREATER && lowest > reference))) {
+          material.alphaTestEnabled = false;
+          material.alphaTestCompareOp = VK_COMPARE_OP_ALWAYS;
+        }
+      }
     } else {
       setTextureStageState(d3d9State(), firstStage, useStageTextureFactorBlending, useMultipleStageTextureFactorBlending,
                            m_activeDrawCallState.materialData, m_activeDrawCallState.transformData);
     }
     if (!FixedFunction) {
       applyMaterialColor();
+      applyDetailTexture();
       applyPbrTextures();
       applyShaderEmission();
     }
@@ -5623,7 +6606,8 @@ namespace dxvk {
       }
       
       // Check if an ignore texture is bound
-      if (m_activeDrawCallState.getCategoryFlags().test(InstanceCategories::Ignore)) {
+      if (m_activeDrawCallState.getCategoryFlags().test(InstanceCategories::Ignore) &&
+          ParticleVolumes::classify(textureHash) == ParticleVolumes::Kind::None) {
         return false;
       }
 
@@ -5654,6 +6638,106 @@ namespace dxvk {
     return true;
   }
 
+  bool D3D9Rtx::collectParticleVolumes(const VertexContext vertexContext[caps::MaxStreams], const DrawContext& drawContext) {
+    auto kind = ParticleVolumes::classify(m_activeDrawCallState.materialData.getColorTexture().getImageHash());
+    const VertexContext& stream = vertexContext[0];
+    // X-Ray's particle vertices: position, color, texture coordinate.
+    if (kind == ParticleVolumes::Kind::None || stream.stride != 24 || stream.mappedSlice.mapPtr == nullptr ||
+        drawContext.PrimitiveType != D3DPT_TRIANGLELIST || drawContext.NumVertices < 4 || !m_parent->UseProgrammableVS()) {
+      return false;
+    }
+    const auto* matrixConstant = findCtabMatrix(d3d9State().vertexShader->GetCommonShader()->GetCtabConstants(), "m_WVP");
+    if (matrixConstant == nullptr) {
+      return false;
+    }
+    const Matrix4 toClip = loadConstantMatrix(d3d9State().vsConsts, *matrixConstant);
+    // The world has no scale, so the length of a clip axis is the projection's.
+    const float projectionX = std::sqrt(toClip[0][0] * toClip[0][0] + toClip[1][0] * toClip[1][0] + toClip[2][0] * toClip[2][0]);
+    const float projectionY = std::sqrt(toClip[0][1] * toClip[0][1] + toClip[1][1] * toClip[1][1] + toClip[2][1] * toClip[2][1]);
+    if (!(projectionX > 1e-4f) || !(projectionY > 1e-4f)) {
+      return false;
+    }
+
+    const int64_t first = int64_t(drawContext.BaseVertexIndex) + drawContext.MinVertexIndex;
+    const size_t begin = size_t(stream.offset) + size_t(std::max<int64_t>(first, 0)) * stream.stride;
+    const size_t bytes = size_t(drawContext.NumVertices) * stream.stride;
+    if (first < 0 || begin + bytes > stream.pVBO->Desc()->Size) {
+      return false;
+    }
+    struct Vertex { float x, y, z; uint32_t color; float u, v; };
+    static_assert(sizeof(Vertex) == 24);
+    // The buffer is write combined, so it is read once, in order.
+    std::vector<Vertex> corners(drawContext.NumVertices / 4 * 4);
+    std::memcpy(corners.data(), static_cast<const uint8_t*>(stream.mappedSlice.mapPtr) + begin, corners.size() * sizeof(Vertex));
+
+    // The view model's camera is the only other one: the weapon's own effects.
+    const float mainX = m_activeDrawCallState.transformData.viewToProjection[0][0];
+    const bool own = std::abs(mainX) > 1e-4f && std::abs(projectionX / std::abs(mainX) - 1.f) > 0.02f;
+    const bool additive = d3d9State().renderStates[D3DRS_DESTBLEND] == D3DBLEND_ONE;
+
+    // A texture that several effects share follows the effect: the player's own weapon, or smoke that is blended.
+    using Kind = ParticleVolumes::Kind;
+    if (kind == Kind::Fire && !additive) {
+      kind = Kind::Smoke;
+    }
+    if (own) {
+      kind = kind == Kind::Smoke ? Kind::GunSmoke : kind == Kind::Fire ? Kind::Flash : kind == Kind::FireGlow ? Kind::FlashGlow : kind;
+    }
+    const bool wanted = kind == Kind::GunSmoke ? ParticleVolumes::gunSmoke() : kind == Kind::Smoke ? ParticleVolumes::smoke() :
+                        kind == Kind::Flash || kind == Kind::FlashGlow ? ParticleVolumes::muzzleFlash() : ParticleVolumes::fire();
+    if (!wanted) {
+      return false;
+    }
+    if (kind == Kind::FlashGlow) {
+      return true;
+    }
+
+    std::vector<ParticleVolumes::Card> cards;
+    cards.reserve(corners.size() / 4);
+    for (size_t i = 0; i + 3 < corners.size(); i += 4) {
+      const Vertex* c = &corners[i];
+      const Vector3 middle((c[0].x + c[1].x + c[2].x + c[3].x) * 0.25f, (c[0].y + c[1].y + c[2].y + c[3].y) * 0.25f,
+                           (c[0].z + c[1].z + c[2].z + c[3].z) * 0.25f);
+      const auto edge = [c](int a, int b) { return length(Vector3(c[a].x - c[b].x, c[a].y - c[b].y, c[a].z - c[b].z)); };
+      // The texture runs along u from left to right and along v from top to bottom.
+      const bool firstIsAcross = std::abs(c[0].u - c[1].u) > std::abs(c[0].v - c[1].v);
+      const float a = edge(0, 1) * 0.5f, b = edge(1, 3) < edge(1, 2) ? edge(1, 3) * 0.5f : edge(1, 2) * 0.5f;
+
+      ParticleVolumes::Card card;
+      const auto clip = [&](int column) { return middle.x * toClip[0][column] + middle.y * toClip[1][column] + middle.z * toClip[2][column] + toClip[3][column]; };
+      card.clipX = clip(0);
+      card.clipY = clip(1);
+      card.clipW = clip(3);
+      card.halfWidth = firstIsAcross ? a : b;
+      card.halfHeight = firstIsAcross ? b : a;
+      card.projectionX = projectionX;
+      card.color = c[0].color;
+      if (additive && d3d9State().renderStates[D3DRS_SRCBLEND] == D3DBLEND_ONE) {
+        card.color |= 0xff000000u; // The blend ignores alpha.
+      }
+      card.texture = m_activeDrawCallState.materialData.getColorTexture().getImageHash();
+      card.kind = kind;
+      card.additive = additive;
+      if (std::isfinite(card.clipX) && std::isfinite(card.clipY) && std::isfinite(card.clipW) && card.halfWidth > 1e-4f && card.halfHeight > 1e-4f) {
+        cards.push_back(card);
+      }
+    }
+
+    // Sparks are tiny cards with a flame's texture. They stay cards.
+    if (!own && (kind == Kind::Fire || kind == Kind::Flame) &&
+        std::all_of(cards.begin(), cards.end(), [](const auto& card) { return std::max(card.halfWidth, card.halfHeight) < 0.045f; })) {
+      return false;
+    }
+    // The whole draw stays cards when all of it is far away.
+    if (std::none_of(cards.begin(), cards.end(), [](const auto& card) { return card.clipW < ParticleVolumes::maxDistance(); })) {
+      return false;
+    }
+    m_parent->EmitCs([cCards = std::move(cards)](DxvkContext* ctx) mutable {
+      ParticleVolumes::submit(std::move(cCards));
+    });
+    return true;
+  }
+
   PrepareDrawFlags D3D9Rtx::PrepareDrawGeometryForRT(const bool indexed, const DrawContext& context) {
     if (!RtxOptions::enableRaytracing() || !m_enableDrawCallConversion) {
       return PrepareDrawFlag::PreserveDrawCallAndItsState;
@@ -5666,7 +6750,10 @@ namespace dxvk {
     IndexContext indices;
     if (indexed) {
       D3D9CommonBuffer* ibo = GetCommonBuffer(d3d9State().indices);
-      assert(ibo != nullptr);
+      // D3D9 rejects an indexed draw without an index buffer. X-Ray issues some while a level loads.
+      if (ibo == nullptr) {
+        return PrepareDrawFlag::Ignore;
+      }
 
       indices.ibo = ibo;
       indices.indexBuffer = ibo->GetMappedSlice();
@@ -5681,7 +6768,6 @@ namespace dxvk {
       if (vbo != nullptr) {
         vertices[i].stride = dx9Vbo.stride;
         vertices[i].offset = dx9Vbo.offset;
-        vertices[i].buffer = vbo->GetBufferSlice<D3D9_COMMON_BUFFER_TYPE_MAPPING>();
         vertices[i].mappedSlice = vbo->GetMappedSlice();
         vertices[i].pVBO = vbo;
 
@@ -5719,7 +6805,47 @@ namespace dxvk {
     if ((flags & PrepareDrawFlag::CommitToRayTracing) && perDraw) {
       m_frontendDecision = m_frontendApp.perDraw(frontendFog());
     } else if (flags & PrepareDrawFlag::CommitToRayTracing) {
-      observeFrontendInputs(indices, vertices, context, false, flags);
+      if (m_drawReuse == DrawReuse::None) {
+        observeFrontendInputs(indices, vertices, context, false, flags);
+        // The original draw only runs its vertex shader for the capture, and the ray traced image covers what it
+        // rasterizes. An unchanged draw the scene already has needs neither. Any other draw needs its state on the CS
+        // thread, for the capture replay or a raster service such as the sky.
+        // A blended draw captures nothing.
+        if ((m_worldSpaceDraw.blended || (m_worldSpaceDraw.captureSkipped && m_frontendDecision.skip)) &&
+            WorldSpaceCapture::reuseUnchangedDraws()) {
+          flags = PrepareDrawFlag::CommitToRayTracing |
+            (m_activeDrawCallState.testCategoryFlags(CATEGORIES_REQUIRE_DRAW_CALL_STATE) ? PrepareDrawFlag::ApplyDrawState : 0);
+        }
+      } else if (m_drawReuse == DrawReuse::Decided) {
+        // The preparation reset what sendFrontendCamera set for the draw.
+        m_activeDrawCallState.hasSkinningView = m_frontendDecision.hasSkinningView;
+        if (m_frontendDecision.cameraType != frontends::d3d9::Decision::kNoCamera) {
+          m_activeDrawCallState.cameraType = translator::CameraClass(m_frontendDecision.cameraType);
+        }
+      }
+    } else if (m_drawReuse == DrawReuse::Decided) {
+      m_frontendDecision = frontends::d3d9::Decision();
+    }
+    // The capture is skipped before the frontend decides. A draw it hands over or updates after all needs its vertices:
+    // without them, a scene copy that is missing or differs would leave the object out of this frame.
+    if (!perDraw && (flags & PrepareDrawFlag::CommitToRayTracing) && m_worldSpaceDraw.captureSkipped && !m_frontendDecision.skip &&
+        (m_frontendDecision.mode == frontends::d3d9::CommitMode::HandoverFirstDraw ||
+         m_frontendDecision.mode == frontends::d3d9::CommitMode::Update) &&
+        WorldSpaceCapture::recaptureOnlyMismatches()) {
+      if (!m_worldSpaceDraw.blended) {
+        prepareVertexCapture(m_preparedVertexOffset);
+        ++m_lateCaptures;
+      }
+      m_worldSpaceDraw.captureSkipped = false;
+      m_activeDrawCallState.worldSpaceCaptureSkipped = false;
+      m_activeDrawCallState.worldSpaceCaptureSlot = 0;
+    }
+    // The bones place the vertices in the object, and its matrix places the object in the world. The frontend has matched
+    // the draw by its placement above, as it matches a captured one.
+    if ((flags & PrepareDrawFlag::CommitToRayTracing) && m_worldSpaceDraw.blended) {
+      DrawCallTransforms& transforms = m_activeDrawCallState.transformData;
+      transforms.objectToWorld = m_worldSpaceDraw.blendObjectToWorld;
+      transforms.objectToView = transforms.worldToView * transforms.objectToWorld;
     }
     recordDrawCensus(flags);
     return countPrepareOutcome(flags);
@@ -5840,10 +6966,13 @@ namespace dxvk {
         m_frontendVsConstantsHash = hashVertexShaderConstants(0, pKept);
       }
       in.vsConstants = m_frontendVsConstantsHash;
+      in.placement = worldSpaceCaptureEnabled() ? instanceConstantsKey(true) : 0;
       if (m_parent->m_vsShaderMasks.samplerMask & m_parent->m_activeTextures) {
         in.flags |= DrawInputs::kVertexTextures;
       }
-      if (useVertexCapture()) {
+      // A replayed world-space capture writes world positions from the shader's constants alone. The fixed-function
+      // matrices are then whatever an earlier draw left there, so they would show a change where there is none.
+      if (useVertexCapture() && !(m_worldSpaceDraw.active && !m_worldSpaceDraw.patches.empty())) {
         // The capture output is object space through the inverses of these (prepareVertexCapture), so a change of
         // any of them changes the captured positions even with the same constants. The world matrix is included so a
         // captured draw is never treated as a move.
@@ -6078,7 +7207,7 @@ namespace dxvk {
       uint32_t skyByDrawCallId;
       uint32_t raytracedRenderTarget;
     } misc {
-      in.indices.version, in.psBytecode, in.extra, g_rtxOptionResolveGeneration.load(std::memory_order_acquire),
+      in.indices.version, in.psBytecode, in.extra, g_rtxOptionDrawGeneration.load(std::memory_order_acquire),
       uint32_t(in.flags), (m_parent->m_alphaSwizzleRTs & (1 << kRenderTargetIndex)) ? 1u : 0u,
       m_activeDrawCallState.drawCallID < RtxOptions::skyDrawcallIdThreshold() ? 1u : 0u,
       (m_activeDrawCallState.isUsingRaytracedRenderTarget ? 1u : 0u) | (m_activeDrawCallState.isDrawingToRaytracedRenderTarget ? 2u : 0u)
@@ -6267,6 +7396,303 @@ namespace dxvk {
     }
   }
 
+  bool D3D9Rtx::canReuseDraws() const {
+    const uint64_t optionGeneration = g_rtxOptionDrawGeneration.load(std::memory_order_acquire);
+    if (m_reuseOptionsGeneration != optionGeneration) {
+      m_reuseOptionsGeneration = optionGeneration;
+      // What these options read is not in the key.
+      m_reuseOptions = WorldSpaceCapture::reuseUnchangedDraws() && useVertexCapture() && worldSpaceCaptureEnabled() &&
+        !WorldSpaceCapture::autoDetect() && !WorldSpaceCapture::logChangingConstants() &&
+        WorldSpaceCapture::materialColorConstants().empty() && !ShaderEmission::enable() && !VertexColorLights::enable() &&
+        !ShaderLights::vertexShaderLights() && !ShaderLights::pixelShaderLights() &&
+        RtxOptions::skyAutoDetect() == SkyAutoDetectMode::None;
+    }
+    return m_reuseOptions && m_parent->UseProgrammableVS() && d3d9State().vertexShader != nullptr &&
+      !m_activeDrawCallState.isUsingRaytracedRenderTarget && !m_activeDrawCallState.isDrawingToRaytracedRenderTarget &&
+      m_parent->GetInstanceCount() <= 1;
+  }
+
+  XXH64_hash_t D3D9Rtx::reuseKey(const IndexContext& indexContext, const VertexContext vertexContext[caps::MaxStreams],
+                                 const DrawContext& drawContext) {
+    // The camera is resolved before this, and a draw that waits for its camera, or that follows it, is not reused.
+    if (!m_worldSpaceDraw.active || m_worldSpaceDraw.patches.empty() || m_worldSpaceDraw.deferSubmission ||
+        m_worldSpaceDraw.eyeRelative || m_worldSpaceDraw.cameraUnconfirmed || m_worldSpaceDraw.relativeMultiply ||
+        !m_worldSpaceDraw.stableRegisters.empty() || (m_parent->m_vsShaderMasks.samplerMask & m_parent->m_activeTextures) != 0) {
+      return kEmptyHash;
+    }
+    const Direct3DState9& s = d3d9State();
+    // Everything is gathered and hashed once, which is faster than many short hashes.
+    alignas(64) uint8_t parts8[4096];
+    size_t size = 0;
+    XXH64_hash_t key = kEmptyHash;
+    const auto mix = [&](const auto& value) {
+      static_assert(sizeof(value) <= 256);
+      if (size + sizeof(value) > sizeof(parts8)) {
+        key = XXH3_64bits_withSeed(parts8, size, key);
+        size = 0;
+      }
+      memcpy(parts8 + size, &value, sizeof(value));
+      size += sizeof(value);
+    };
+    uint32_t streams = 0;
+    for (uint32_t i = 0; i < caps::MaxStreams; i++) {
+      const VertexContext& stream = vertexContext[i];
+      if (stream.pVBO == nullptr) {
+        continue;
+      }
+      if (dynamicBuffer(*stream.pVBO, true)) {
+        return kEmptyHash;
+      }
+      ++streams;
+      const uint64_t parts[5] = { i, stream.pVBO->remixResourceId, stream.pVBO->remixContentVersion, stream.offset, stream.stride };
+      mix(parts);
+    }
+    if (streams == 0) {
+      return kEmptyHash;
+    }
+    if (indexContext.ibo != nullptr) {
+      if (dynamicBuffer(*indexContext.ibo, true)) {
+        return kEmptyHash;
+      }
+      const uint64_t parts[3] = { indexContext.ibo->remixResourceId, indexContext.ibo->remixContentVersion, uint64_t(indexContext.indexType) };
+      mix(parts);
+    }
+    const D3D9CommonShader* pPixelShader = s.pixelShader != nullptr ? s.pixelShader->GetCommonShader() : nullptr;
+    const uint64_t draw[12] = {
+      uint64_t(int64_t(drawContext.BaseVertexIndex)), drawContext.StartIndex, drawContext.PrimitiveCount, drawContext.MinVertexIndex,
+      drawContext.NumVertices, uint64_t(drawContext.PrimitiveType), reinterpret_cast<uintptr_t>(s.vertexDecl.ptr()),
+      s.vertexShader->GetCommonShader()->GetBytecodeHash(), pPixelShader != nullptr ? pPixelShader->GetBytecodeHash() : 0,
+      m_parent->GetRemixPassStateHash(), g_rtxOptionDrawGeneration.load(std::memory_order_acquire),
+      ((m_parent->m_alphaSwizzleRTs & (1 << kRenderTargetIndex)) ? 1u : 0u) |
+        (m_activeDrawCallState.drawCallID < RtxOptions::skyDrawcallIdThreshold() ? 2u : 0u) };
+    mix(draw);
+    // The fog is read again for every draw, and a draw without fog of its own keeps the values an earlier one set.
+    // The other render states and the texture stages are in the pass state hash.
+    mix(s.viewport);
+    mix(s.clipPlanes);
+    mix(s.streamFreq);
+    mix(s.material);
+
+    // The textures the shaders sample, and the first two, which a material without a named albedo sampler takes.
+    const uint32_t sampled = m_parent->m_psShaderMasks.samplerMask & m_parent->m_activeTextures;
+    for (uint32_t stage : bit::BitMask(sampled | (m_parent->m_activeTextures & 3u))) {
+      if (stage >= s.textures.size() || s.textures[stage] == nullptr) {
+        continue;
+      }
+      D3D9CommonTexture* pTexture = GetCommonTexture(s.textures[stage]);
+      if (pTexture == nullptr) {
+        continue;
+      }
+      if (((sampled >> stage) & 1u) != 0 && (pTexture->IsRenderTarget() || pTexture->IsDepthStencil())) {
+        return kEmptyHash;
+      }
+      const DxvkImage* pImage = pTexture->GetImage().ptr();
+      const uint64_t parts[3] = { stage | (uint32_t(pTexture->GetLowestAlpha()) << 8), reinterpret_cast<uintptr_t>(pImage),
+                                  pImage != nullptr ? pImage->getHash() : 0 };
+      mix(parts);
+      mix(s.samplerStates[stage]);
+    }
+
+    // The constants the material reads: those that decide the alpha test, and the detail texture's scale.
+    if (pPixelShader != nullptr) {
+      const DxsoAlphaOutput& alpha = pPixelShader->GetCaptureInfo().analysis.alphaOutput;
+      if (alpha.kind == DxsoAlphaOutput::Kind::Unknown && alpha.drawConstants.any()) {
+        for (uint32_t reg = 0; reg < caps::MaxFloatConstantsPS; ++reg) {
+          if (alpha.drawConstants[reg]) {
+            mix(s.psConsts.fConsts[reg]);
+          }
+        }
+      }
+    }
+    for (const std::string& name : m_worldSpaceNames.detailScale) {
+      const DxsoCtab::Constant* pConstant = findShaderConstant(*s.vertexShader->GetCommonShader(), name);
+      if (pConstant != nullptr && pConstant->registerIndex < caps::MaxFloatConstantsVS) {
+        mix(s.vsConsts.fConsts[pConstant->registerIndex].x);
+      }
+    }
+    mix(instanceConstantsKey(false));
+    key = XXH3_64bits_withSeed(parts8, size, key);
+    DxsoConstantMask kept;
+    key = hashVertexShaderConstants(key, keptConstants(kept));
+    return key == kEmptyHash ? 1 : key;
+  }
+
+  D3D9Rtx::ReusableDraw* D3D9Rtx::findReusableDraw(XXH64_hash_t key) {
+    if (m_pLastReused != nullptr && m_pLastReused->successor.epoch == m_reuseEpoch && m_pLastReused->successor.pDraw->key == key) {
+      return m_pLastReused->successor.pDraw;
+    }
+    const auto found = m_reusableDraws.find(key);
+    return found != m_reusableDraws.end() ? &found->second : nullptr;
+  }
+
+  void D3D9Rtx::loadSuccessor(const ReusableDraw& draw) const {
+    const ReusableDraw::Successor& next = draw.successor;
+    if (next.epoch != m_reuseEpoch) {
+      return;
+    }
+    const auto load = [](const void* pData, size_t size) {
+      constexpr size_t kCacheLine = 64;
+      const uintptr_t start = reinterpret_cast<uintptr_t>(pData) & ~uintptr_t(kCacheLine - 1);
+      for (uintptr_t line = start; line < reinterpret_cast<uintptr_t>(pData) + size; line += kCacheLine) {
+        _mm_prefetch(reinterpret_cast<const char*>(line), _MM_HINT_T0);
+      }
+    };
+    load(next.pDraw, sizeof(ReusableDraw));
+    // The change test's record and what follows it, at the start of the object.
+    constexpr size_t kObjectHead = 256;
+    load(next.pObject, next.pObject != nullptr ? kObjectHead : 0);
+    load(next.pSlot, next.pSlot != nullptr ? 64 : 0);
+    m_captureInputsPrevious.prefetch(next.captureSlot);
+    m_captureInputsCurrent.prefetch(next.captureSlot);
+    if (next.meshKey != kEmptyHash) {
+      m_worldSpaceSentMeshes.prefetch(next.meshKey);
+    }
+  }
+
+  void D3D9Rtx::linkReusedDraw(ReusableDraw& draw) {
+    if (m_pLastReused != nullptr) {
+      ReusableDraw::Successor& next = m_pLastReused->successor;
+      next.pDraw = &draw;
+      next.epoch = m_reuseEpoch;
+      next.pObject = m_frontendDecision.pObjectAddress;
+      next.pSlot = m_frontendDecision.pSlotAddress;
+      next.captureSlot = draw.captureSlot;
+      next.meshKey = draw.meshKey;
+    }
+    m_pLastReused = &draw;
+  }
+
+  bool D3D9Rtx::tryReuseDraw(const IndexContext& indexContext, const VertexContext vertexContext[caps::MaxStreams],
+                             const DrawContext& drawContext, PrepareDrawFlags& flags) {
+    m_reuseDraw.captureSlot = kEmptyHash;
+    m_reuseDraw.captureInputs = kEmptyHash;
+    m_reuseDraw.meshKey = kEmptyHash;
+    m_reuseKey = reuseKey(indexContext, vertexContext, drawContext);
+    if (m_reuseKey == kEmptyHash) {
+      return false;
+    }
+    ReusableDraw* const pStored = findReusableDraw(m_reuseKey);
+    // A draw of an earlier frame can be reused while the scene still has its object, which the decision below finds out.
+    const bool returning = pStored != nullptr && pStored->frame + 1 < m_reuseFrame &&
+      pStored->frame + WorldSpaceCapture::reuseDrawsAfterFrames() >= m_reuseFrame;
+    if (pStored == nullptr || (pStored->frame + 1 != m_reuseFrame && !returning)) {
+      perf::countD3D9(perf::D3D9Ctr::PreKeyMisses);
+      return false;
+    }
+    ReusableDraw& stored = *pStored;
+    if (returning) {
+      // Decided at once: what the last decision noted is out of date.
+      stored.keys.valid = false;
+      stored.decideLater = false;
+    }
+    loadSuccessor(stored);
+    // Only a draw whose capture the scene has from the last frame, and which is not another pass of a mesh sent in this one.
+    const auto previous = m_captureInputsPrevious.find(stored.captureSlot);
+    // The slot of a returning draw is free, unless another draw has used it since.
+    const bool captured = returning ? previous == m_captureInputsPrevious.end() && m_captureInputsCurrent.count(stored.captureSlot) == 0
+      : previous != m_captureInputsPrevious.end() && previous->second == stored.captureInputs;
+    if (!captured ||
+        (stored.meshKey != kEmptyHash && m_worldSpaceSentMeshes.count(stored.meshKey) != 0)) {
+      perf::countD3D9(perf::D3D9Ctr::PreKeyMisses);
+      return false;
+    }
+    const uint32_t checkFrames = WorldSpaceCapture::reuseUnchangedDrawsCheckFrames();
+    if (checkFrames != 0 && m_reuseFrame % checkFrames == 0) {
+      if (m_parent->GetRemixPassStateHash() != m_parent->ComputeRemixPassStateHash()) {
+        ONCE(Logger::err("[DrawReuse] mismatch: the pass state hash is out of date"));
+      }
+      m_reuseCheck = true;
+      return false;
+    }
+
+    // What the preparation leaves behind for later draws and frames.
+    stored.frame = m_reuseFrame;
+    m_captureInputsCurrent[stored.captureSlot] = stored.captureInputs;
+    if (stored.meshKey != kEmptyHash) {
+      m_worldSpaceSentMeshes.emplace(stored.meshKey, true);
+    }
+    const auto& rs = d3d9State().renderStates;
+    m_activeDrawCallState.categories = CategoryFlags(stored.prepared.categories);
+    const bool sky = m_activeDrawCallState.categories.test(InstanceCategories::Sky);
+    setFogState(m_parent, m_activeDrawCallState.fogState);
+    if (RtxOptions::fogIgnoreSky() && sky) {
+      m_activeDrawCallState.fogState.mode = frontend::FogMode::None;
+    }
+    if (!sky && m_worldSpaceFrameCamera.resolved && !m_worldSpaceFrameCamera.committed) {
+      m_worldSpaceFrameCamera.commit();
+      m_worldSpaceCurrentCameraFrames += m_worldSpaceFrameCamera.current;
+      m_worldSpacePreviousCameraFrames += !m_worldSpaceFrameCamera.current;
+    }
+    m_activeDrawCallState.minZ = std::clamp(d3d9State().viewport.MinZ, 0.0f, 1.0f);
+    m_activeDrawCallState.maxZ = std::clamp(d3d9State().viewport.MaxZ, 0.0f, 1.0f);
+    m_activeDrawCallState.zWriteEnable = rs[D3DRS_ZWRITEENABLE];
+    m_activeDrawCallState.zEnable = rs[D3DRS_ZENABLE] == D3DZB_TRUE;
+    m_activeDrawCallState.vertexBlend = false;
+    m_activeDrawCallState.vertexCaptured = true;
+    m_activeDrawCallState.worldSpaceCaptured = true;
+    m_activeDrawCallState.worldSpaceCaptureSkipped = true;
+    m_activeDrawCallState.worldSpaceCaptureSlot = stored.captureSlot;
+    m_worldSpaceDraw.captureSkipped = true;
+    DrawCallState::trackSkyCameraPosition(m_activeDrawCallState.transformData.worldToView, stored.prepared.zWriteEnable,
+                                          stored.prepared.blending, stored.prepared.skinned, false, m_seenCameraPositions);
+
+    // Used in place, without a copy: the decision sets the place and the world matrix of every draw, but the reach only
+    // of a draw with a known place.
+    translator::DrawInputs& in = stored.in;
+    in.reach = std::numeric_limits<float>::infinity();
+    decideFrontendInputs(in, vertexContext, drawContext, 0, &stored.prepared, &stored.keys, &stored.decideLater);
+    if (!m_frontendDecision.skip) {
+      // The preparation runs now, and finds the mesh not sent yet.
+      if (stored.meshKey != kEmptyHash) {
+        m_worldSpaceSentMeshes.erase(stored.meshKey);
+      }
+      m_drawReuse = DrawReuse::Decided;
+      return false;
+    }
+    perf::countD3D9(perf::D3D9Ctr::PreKeyHits);
+    if (stored.prepared.colorTextureHash != kEmptyHash && frontend::assetUseWanted()) {
+      m_parent->EmitCs([textureHash = XXH64_hash_t(stored.prepared.colorTextureHash)](DxvkContext* ctx) {
+        frontend::SceneInterface { *static_cast<RtxContext*>(ctx) }.reportAssetUse(frontend::AssetUse::Material, textureHash);
+      });
+    }
+    linkReusedDraw(stored);
+    m_drawReuse = DrawReuse::Reused;
+    flags = PrepareDrawFlag::CommitToRayTracing |
+      (m_activeDrawCallState.testCategoryFlags(CATEGORIES_REQUIRE_DRAW_CALL_STATE) ? PrepareDrawFlag::ApplyDrawState : 0);
+    return true;
+  }
+
+  void D3D9Rtx::storeReusableDraw(const translator::DrawInputs& in, const frontends::d3d9::PreparedState& prepared) {
+    if (m_reuseKey == kEmptyHash || !m_activeDrawCallState.worldSpaceCaptured || m_reuseDraw.captureInputs == kEmptyHash ||
+        in.usesCoarseKey()) {
+      return;
+    }
+    m_frontendApp.finishDecisions();  // one of them can use this entry
+    ReusableDraw& stored = m_reusableDraws[m_reuseKey];
+    stored.key = m_reuseKey;
+    if (m_reuseCheck) {
+      ++m_reuseChecks;
+      const char* pDifference = stored.in.identityKey() != in.identityKey() ? "identity"
+        : stored.in.inputsKey(true, true) != in.inputsKey(true, true) ? "inputs"
+        : stored.prepared.categories != prepared.categories ? "categories"
+        : stored.prepared.legacyMaterialHash != prepared.legacyMaterialHash ? "material"
+        : stored.captureSlot != m_reuseDraw.captureSlot || stored.captureInputs != m_reuseDraw.captureInputs ? "capture"
+        : stored.meshKey != m_reuseDraw.meshKey ? "mesh" : nullptr;
+      if (pDifference != nullptr && ++m_reuseMismatches <= 20) {
+        Logger::warn(str::format("[DrawReuse] mismatch: the key matched but the ", pDifference, " differs, vertex shader 0x", std::hex,
+                                 in.vsBytecode, " pixel shader 0x", in.psBytecode, std::dec, ". The first 20 are logged."));
+      }
+    }
+    stored.frame = m_reuseFrame;
+    stored.captureSlot = m_reuseDraw.captureSlot;
+    stored.captureInputs = m_reuseDraw.captureInputs;
+    stored.meshKey = m_reuseDraw.meshKey;
+    stored.in = in;
+    stored.prepared = prepared;
+    stored.keys.valid = false;
+    stored.decideLater = false;
+  }
+
   void D3D9Rtx::observeFrontendInputs(const IndexContext& indexContext, const VertexContext vertexContext[caps::MaxStreams],
                                       const DrawContext& drawContext, bool userPointer, PrepareDrawFlags flags) {
     using translator::DrawInputs;
@@ -6279,12 +7705,6 @@ namespace dxvk {
       describeContent(in, indexContext, vertexContext);
     }
 
-    // Skip, hand over, update or drop.
-    const DrawCallTransforms& transforms = m_activeDrawCallState.getTransformData();
-    translator::CameraInputs camera = frontendCameraInputs(transforms);
-    camera.mainFovHint = m_activeDrawCallState.shaderMainFov;
-    camera.allowCameraUpdate = !m_worldSpaceDraw.deferSubmission;
-
     in.material = m_activeDrawCallState.getMaterialData().computeIdentityHash();
     if (m_worldSpaceDraw.active && WorldSpaceCapture::logChangingConstants() && d3d9State().vertexShader != nullptr) {
       WorldSpaceShaderDraws& shaderDraws = m_worldSpaceShaderDraws[d3d9State().vertexShader->GetCommonShader()->GetBytecodeHash()];
@@ -6293,12 +7713,57 @@ namespace dxvk {
       shaderDraws.dynamic += in.usesCoarseKey() ? 1 : 0;
       m_worldSpaceFrameKeys.insert(key);
     }
+    decideFrontendInputs(in, vertexContext, drawContext, flags, nullptr);
+  }
+
+  bool D3D9Rtx::DecidedState::holds(const translator::CameraInputs& other, const translator::FogRecord& fog) const {
+    const auto same = [](const auto& a, const auto& b) { return std::memcmp(&a, &b, sizeof(a)) == 0; };
+    if (!valid || !same(camera.worldToView, other.worldToView) || !same(camera.viewToProjection, other.viewToProjection) ||
+        !same(camera.objectToWorld, other.objectToWorld) || !same(camera.objectToView, other.objectToView) ||
+        camera.mainFovHint != other.mainFovHint || camera.maxZ != other.maxZ || camera.sky != other.sky ||
+        camera.drawingToRaytracedRenderTarget != other.drawingToRaytracedRenderTarget || camera.preCombined != other.preCombined ||
+        camera.skinned != other.skinned || camera.allowCameraUpdate != other.allowCameraUpdate) {
+      return false;
+    }
+    if (fog.mode == 0) {
+      return true;
+    }
+    for (uint32_t i = 0; i < std::min(fogCount, uint32_t(fogs.size())); ++i) {
+      if (same(fogs[i], fog)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void D3D9Rtx::DecidedState::note(const translator::CameraInputs& other, const translator::FogRecord& fog,
+                                   const frontends::d3d9::Decision& decision) {
+    // The first draw of a camera sends it, and the next one shows how a draw is classified once it is sent.
+    valid = !decision.feedCamera && !other.preCombined && !other.skinned;
+    camera = other;
+    cameraType = decision.cameraType;
+    if (fog.mode != 0 && std::none_of(fogs.begin(), fogs.begin() + std::min(fogCount, uint32_t(fogs.size())),
+                                      [&](const translator::FogRecord& known) { return std::memcmp(&known, &fog, sizeof(fog)) == 0; })) {
+      fogs[fogCount++ % fogs.size()] = fog;
+    }
+  }
+
+  void D3D9Rtx::decideFrontendInputs(translator::DrawInputs& in, const VertexContext vertexContext[caps::MaxStreams],
+                                     const DrawContext& drawContext, PrepareDrawFlags flags,
+                                     frontends::d3d9::PreparedState* pStored, translator::DrawKeys* pKeys, bool* pDecideLater) {
+    using translator::DrawInputs;
+    // Skip, hand over, update or drop.
+    const DrawCallTransforms& transforms = m_activeDrawCallState.getTransformData();
+    translator::CameraInputs camera = frontendCameraInputs(transforms);
+    camera.mainFovHint = m_activeDrawCallState.shaderMainFov;
+    camera.allowCameraUpdate = !m_worldSpaceDraw.deferSubmission;
     in.objectToWorld = camera.objectToWorld;
     in.anchor = camera.objectToWorld[3].xyz();
     // A world-space captured draw's world matrix is the identity, so its place comes from the matrix the replay writes or,
     // for a batch, whose mesh holds no place, from the world places among its constants.
     translator::PlaceList places;
     bool placeKnown = false;
+    bool instancePlaced = false;
     if (m_worldSpaceDraw.active) {
       // The captured positions are written on the GPU after this, so the buffer still holds another draw's.
       in.anchor = m_worldSpaceDraw.placement[3].xyz();
@@ -6313,6 +7778,19 @@ namespace dxvk {
           placeKnown = lengthSqr(place) > 0.f;
           in.anchor = placeKnown ? place : in.anchor;
         }
+      }
+      if (!placeKnown && resolveInstancePlaces()) {
+        // One copy has its transform. A batch has the places of its copies.
+        if (!m_instancePlaces.empty()) {
+          places.pPlaces = m_instancePlaces.data();
+          places.count = m_instancePlaces.size();
+          places.eye = eye;
+          in.anchor = m_instancePlaces.front().second.xyz();
+        } else {
+          in.anchor = m_instancePlacement[3].xyz();
+        }
+        placeKnown = true;
+        instancePlaced = true;
       }
       // A coarse key is shared by look-alike objects and says nothing about the place, and a draw that waits for its
       // camera has a key of its own.
@@ -6334,8 +7812,10 @@ namespace dxvk {
         in.extent = drawnExtent(positions, first, m_activeDrawCallState.getGeometryData().vertexCount, camera.objectToWorld);
       }
     }
-    in.textureTransform = transforms.textureTransform;
-    in.texgenMode = uint32_t(transforms.texgenMode);
+    if (pStored == nullptr) {
+      in.textureTransform = transforms.textureTransform;
+      in.texgenMode = uint32_t(transforms.texgenMode);
+    }
 
     in.flags |= m_activeDrawCallState.vertexCaptured ? DrawInputs::kVertexCapture : 0;
 
@@ -6344,25 +7824,48 @@ namespace dxvk {
     camera.drawingToRaytracedRenderTarget = m_activeDrawCallState.isDrawingToRaytracedRenderTarget;
     camera.skinned = (in.flags & DrawInputs::kSkinned) != 0;
     // What this preparation derived, kept for later skips of the object.
-    frontends::d3d9::PreparedState prepared;
-    prepared.categories = m_activeDrawCallState.getCategoryFlags().raw();
-    prepared.colorTextureHash = m_activeDrawCallState.getMaterialData().getColorTexture().getImageHash();
-    prepared.applyDrawState = (flags & PrepareDrawFlag::ApplyDrawState) != 0;
-    prepared.zWriteEnable = m_activeDrawCallState.zWriteEnable;
-    prepared.blending = m_activeDrawCallState.getMaterialData().blendMode.enableBlending;
-    prepared.skinned = m_activeDrawCallState.futureSkinningData.valid();
-    prepared.legacyMaterialHash = m_activeDrawCallState.getMaterialData().getHash();
-    prepared.convertsToLight = RtxOptions::shouldConvertToLight(m_activeDrawCallState.getMaterialData().getHash());
-    prepared.raytracedRenderTarget = m_activeDrawCallState.isDrawingToRaytracedRenderTarget ||
-                                     m_activeDrawCallState.isUsingRaytracedRenderTarget;
-    prepared.skyAutoDetected = m_activeDrawCallState.skyAutoDetected;
-    prepared.fog = frontendFog();
-    if (m_frontendApp.statsActive()) {
-      prepared.materialParts = materialIdentityParts(m_activeDrawCallState.getMaterialData());
+    frontends::d3d9::PreparedState preparedNow;
+    frontends::d3d9::PreparedState& prepared = pStored != nullptr ? *pStored : preparedNow;
+    if (pStored == nullptr) {
+      prepared.categories = m_activeDrawCallState.getCategoryFlags().raw();
+      prepared.colorTextureHash = m_activeDrawCallState.getMaterialData().getColorTexture().getImageHash();
+      prepared.applyDrawState = (flags & PrepareDrawFlag::ApplyDrawState) != 0;
+      prepared.zWriteEnable = m_activeDrawCallState.zWriteEnable;
+      prepared.blending = m_activeDrawCallState.getMaterialData().blendMode.enableBlending;
+      prepared.skinned = m_activeDrawCallState.futureSkinningData.valid();
+      prepared.legacyMaterialHash = m_activeDrawCallState.getMaterialData().getHash();
+      prepared.convertsToLight = RtxOptions::shouldConvertToLight(m_activeDrawCallState.getMaterialData().getHash());
+      prepared.raytracedRenderTarget = m_activeDrawCallState.isDrawingToRaytracedRenderTarget ||
+                                       m_activeDrawCallState.isUsingRaytracedRenderTarget;
+      prepared.skyAutoDetected = m_activeDrawCallState.skyAutoDetected;
+      if (m_frontendApp.statsActive()) {
+        prepared.materialParts = materialIdentityParts(m_activeDrawCallState.getMaterialData());
+      }
     }
-    m_frontendDecision = m_frontendApp.decide(in, camera, &prepared, places);
+    prepared.fog = frontendFog();
+    if (pStored == nullptr) {
+      storeReusableDraw(in, prepared);
+    }
+    if (pDecideLater != nullptr && *pDecideLater && places.count == 0 && WorldSpaceCapture::decideReusedDrawsLater() &&
+        m_decidedState.holds(camera, prepared.fog) &&
+        m_frontendApp.decideLater(in, m_decidedState.camera, prepared, pKeys, *pDecideLater)) {
+      // What a skip leaves behind.
+      m_frontendDecision = frontends::d3d9::Decision();
+      m_activeDrawCallState.vertexPlacement = Matrix4();
+      m_activeDrawCallState.placedMesh = 0;
+      m_activeDrawCallState.placedList = 0;
+      m_activeDrawCallState.otherPlaces = false;
+      m_activeDrawCallState.hasSkinningView = false;
+      m_activeDrawCallState.cameraType = translator::CameraClass(m_decidedState.cameraType);
+      return;
+    }
+    m_frontendDecision = m_frontendApp.decide(in, camera, &prepared, places, pKeys);
+    m_decidedState.note(camera, prepared.fog, m_frontendDecision);
+    if (pDecideLater != nullptr) {
+      *pDecideLater = m_frontendDecision.skip;
+    }
     const bool placed = m_worldSpaceDraw.active && !m_frontendDecision.skip;
-    m_activeDrawCallState.vertexPlacement = placed ? m_worldSpaceDraw.placement : Matrix4();
+    m_activeDrawCallState.vertexPlacement = !placed ? Matrix4() : instancePlaced ? m_instancePlacement : m_worldSpaceDraw.placement;
     m_activeDrawCallState.placedMesh = placed && placeKnown ? meshRangeKey(vertexContext, drawContext) : 0;
     m_activeDrawCallState.placedList = placed ? places.key() : 0;
     m_activeDrawCallState.otherPlaces = placed && m_frontendDecision.otherPlaces;
@@ -6425,7 +7928,8 @@ namespace dxvk {
     VertexContext vertices[caps::MaxStreams];
     vertices[0].stride = vertexStride;
     vertices[0].offset = 0;
-    vertices[0].buffer = buffer.slice.subSlice(0, vertexSize);
+    const DxvkBufferSlice userVertices = buffer.slice.subSlice(0, vertexSize);
+    vertices[0].pUserBuffer = &userVertices;
     vertices[0].mappedSlice = buffer.slice.getSliceHandle(0, vertexSize);
     vertices[0].canUseBuffer = true;
 
@@ -6524,9 +8028,20 @@ namespace dxvk {
                                  : std::string("scene target never read by a draw, injected at the frame end instead"),
                                " | draws into it before ", m_sceneDrawsBeforeInject, ", after (raster) ", m_sceneDrawsAfterInject));
     }
+    const bool injectedByDraw = m_rtxInjectTriggered;
     m_rtxInjectTriggered = false;
     m_offscreenSceneTarget = nullptr;
     m_injectedSceneTarget = nullptr;
+    if (WorldSpaceCapture::logChangingConstants() && m_d3d9FrameIndex % 100 == 0) {
+      Logger::info(str::format("[SceneTarget] frame ", m_d3d9FrameIndex, ": scene target ", m_frameSceneTarget != nullptr ? "found" : "none",
+                               ", injected ", injectedByDraw ? "by a draw" : "at the end", " | screen-space draws before the scene ", m_uiTrace.before,
+                               ", into another target ", m_uiTrace.otherTarget, ", after the scene ", m_uiTrace.after,
+                               " | draws after the injection ", m_uiTrace.injected));
+    }
+    m_uiTrace = {};
+    m_frameSceneTarget = nullptr;
+    m_frameSceneDepth = nullptr;
+    m_effectDepthWritten = false;
     m_sceneDrawsBeforeInject = 0;
     m_sceneDrawsAfterInject = 0;
     m_sceneInjectTrigger.clear();
@@ -6538,6 +8053,7 @@ namespace dxvk {
       ONCE(Logger::info("[RTX] All geometry worker task slots were in use, so the D3D9 thread ran some geometry tasks itself."));
     }
     ++m_d3d9FrameIndex;
+    trimCaptureBufferPool();
 #if REMIX_D3D9_FRONTEND
     m_frontendApp.endFrame();
 #endif

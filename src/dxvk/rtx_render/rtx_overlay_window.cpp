@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <algorithm>
+#include <vector>
 #include "rtx_fork_hooks.h"
 #include "rtx_overlay_window.h"
 #include "../imgui/dxvk_imgui.h"
@@ -14,6 +15,7 @@ namespace dxvk {
 #define WM_REMIX_HIDE_OVERLAY (WM_USER+0x7E1+1)
 #define WM_REMIX_SHOW_OVERLAY (WM_USER+0x7E1+2)
 #define WM_REMIX_UPDATE_INPUT_FOCUS (WM_USER+0x7E1+3)
+#define WM_REMIX_UPDATE_MOUSE_WANTED (WM_USER+0x7E1+4)
 
 static LRESULT CALLBACK sWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
   if (msg == WM_NCCREATE) {
@@ -38,6 +40,29 @@ struct DpiCtxGuard {
     }
   }
 };
+
+// Finds the process's raw mouse registration.
+static bool findRawMouseRegistration(RAWINPUTDEVICE& mouse) {
+  UINT count = 0;
+  if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) == UINT(-1) && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+    return false;
+  }
+  if (count == 0) {
+    return false;
+  }
+  std::vector<RAWINPUTDEVICE> devices(count);
+  const UINT read = GetRegisteredRawInputDevices(devices.data(), &count, sizeof(RAWINPUTDEVICE));
+  if (read == UINT(-1)) {
+    return false;
+  }
+  for (UINT i = 0; i < read; i++) {
+    if (devices[i].usUsagePage == 0x01 && devices[i].usUsage == 0x02) {
+      mouse = devices[i];
+      return true;
+    }
+  }
+  return false;
+}
 
 static inline RECT vec4ToRectMinMax(const Vector4& v) {
   RECT rc { (LONG) std::floor(v.x), (LONG) std::floor(v.y), (LONG) std::ceil(v.z), (LONG) std::ceil(v.w) };
@@ -257,6 +282,43 @@ void GameOverlay::update(HWND gameHwnd) {
   }
 }
 
+void GameOverlay::setMouseWanted(bool wanted) {
+  if (m_hwnd && m_mouseWanted.exchange(wanted, std::memory_order_relaxed) != wanted) {
+    PostMessage(hwnd(), WM_REMIX_UPDATE_MOUSE_WANTED, wanted, 0);
+  }
+}
+
+void GameOverlay::updateMouseRegistration(bool wanted) {
+  // The bridge server has its own process, so it keeps the mouse it registered at start.
+  if (env::isRemixBridgeActive()) {
+    return;
+  }
+
+  RAWINPUTDEVICE current {};
+  const bool registered = findRawMouseRegistration(current);
+  const bool ours = registered && current.hwndTarget == m_hwnd;
+  if (wanted == ours) {
+    return;
+  }
+
+  RAWINPUTDEVICE mouse {};
+  mouse.usUsagePage = 0x01;
+  mouse.usUsage = 0x02;
+  if (wanted) {
+    m_gameMouse = registered ? current : RAWINPUTDEVICE {};
+    mouse.dwFlags = RIDEV_INPUTSINK;
+    mouse.hwndTarget = m_hwnd;
+  } else if (m_gameMouse.usUsage != 0 && (m_gameMouse.hwndTarget == nullptr || IsWindow(m_gameMouse.hwndTarget))) {
+    mouse = m_gameMouse;
+  } else {
+    mouse.dwFlags = RIDEV_REMOVE;
+  }
+  if (!RegisterRawInputDevices(&mouse, 1, sizeof(RAWINPUTDEVICE))) {
+    ONCE(Logger::warn(str::format("[Input] Could not ", wanted ? "take the raw mouse for the menu" : "give the raw mouse back to the game",
+                                  ", error ", GetLastError())));
+  }
+}
+
 bool GameOverlay::holdsNativeGameInput() {
   static const bool s_holds = !env::isRemixBridgeActive() && holdGameInputInNativeHosts();
   return s_holds;
@@ -334,6 +396,7 @@ LRESULT GameOverlay::overlayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
     ImGui_ImplWin32_WndProcHandler(
       hWnd, wParam ? WM_SETFOCUS : WM_KILLFOCUS, 0, 0);
     return 0;
+  case WM_REMIX_UPDATE_MOUSE_WANTED: updateMouseRegistration(wParam != 0); return 0;
   case WM_DESTROY: PostQuitMessage(0); return 0;
 
   // Important, we are taking over the implementation of LEAVE to handle mouse interactions with the overlay
@@ -538,7 +601,9 @@ void GameOverlay::windowThreadMain() {
   }
   rid[1].hwndTarget = m_hwnd;
 
-  if (!RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE))) {
+  // In the game's own process the mouse stays with the game until setMouseWanted asks for it.
+  const bool registerMouse = env::isRemixBridgeActive();
+  if (!RegisterRawInputDevices(registerMouse ? rid : rid + 1, registerMouse ? 2 : 1, sizeof(RAWINPUTDEVICE))) {
     Logger::err(str::format("Failed to register raw input for overlay window: ", m_className));
     return;
   }

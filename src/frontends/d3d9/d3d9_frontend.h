@@ -117,6 +117,10 @@ namespace dxvk {
         // A batch holds other objects at some index than in its last draw (translator::PlaceHistory), so its last
         // vertices are no motion history for this draw's.
         bool otherPlaces = false;
+        // Where the object's record and its slot are in memory, to load them early for the object's next draw. Never read
+        // through: they can be gone.
+        const void* pObjectAddress = nullptr;
+        const void* pSlotAddress = nullptr;
       };
 
       class D3D9FrontendApp;
@@ -140,7 +144,7 @@ namespace dxvk {
 
         // Draws whose skipped capture turned out not to match the scene's copy, which were dropped. Read from the D3D9
         // thread, which then captures every draw again.
-        uint32_t skippedCaptureMismatches() const;
+        std::vector<uint64_t> takeSkippedCaptureMismatches();
 
       private:
         friend class D3D9FrontendApp;
@@ -159,8 +163,19 @@ namespace dxvk {
         // One draw committed to ray tracing. camera: the draw's camera inputs, which the frontend classifies.
         // prepared: what the preparation derived, stored for later skips; null when not collected.
         // places: the world places the draw reads from its constants, empty when it has none.
+        // pKeys: where the keys of a draw that is not skinned are kept between frames, when its inputs are kept too.
         Decision decide(const translator::DrawInputs& inputs, const translator::CameraInputs& camera, const PreparedState* prepared = nullptr,
-                        const translator::PlaceList& places = translator::PlaceList());
+                        const translator::PlaceList& places = translator::PlaceList(), translator::DrawKeys* pKeys = nullptr);
+
+        // A draw whose stored preparation is used again, decided on a worker thread in the order of the draws. The caller
+        // takes the usual outcome, a skip, for granted. When the decision is anything else, nothing is sent for the draw,
+        // defer is cleared, and the scene's copy counts as out of date, so the object's next draw has to be decided with
+        // decide() and updates it. Everything pointed to has to stay as it is until the next call of another function here,
+        // which all wait for the decisions still open. Returns false when the draw has to be decided with decide().
+        bool decideLater(const translator::DrawInputs& inputs, const translator::CameraInputs& camera, const PreparedState& prepared,
+                         translator::DrawKeys* pKeys, bool& defer);
+        // Waits for the decisions of decideLater.
+        void finishDecisions() const;
 
         // True while the [D3D9v2] counters are collected (the caller times the pre-key only then).
         bool statsActive() const;

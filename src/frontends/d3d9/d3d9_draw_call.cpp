@@ -76,7 +76,9 @@ namespace dxvk {
       assert(geometryData.blendWeightBuffer.defined());
       assert(skinningData.numBonesPerVertex <= 4);
 
-      if (skinningCamera != nullptr) {
+      if (shaderSkinned) {
+        // The transforms already place the object.
+      } else if (skinningCamera != nullptr) {
         const auto fusedMode = RtxOptions::fusedWorldViewMode();
         if (likely(fusedMode == FusedWorldViewMode::None)) {
           transformData.objectToView = transformData.worldToView;

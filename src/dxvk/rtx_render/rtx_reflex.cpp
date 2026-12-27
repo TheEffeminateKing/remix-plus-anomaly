@@ -243,6 +243,11 @@ namespace dxvk {
       // so a check here is required.
       if (PCLSTATS_IS_PING_MSG_ID(msg.message)) {
         sendPclPing = true;
+      } else if (msg.message == WM_QUIT) {
+        // This runs on the game's thread. Removing its quit message would leave the game running forever, so the
+        // message is posted again for the game's own message loop. Peeking again here would only return it once more.
+        ::PostQuitMessage(static_cast<int>(msg.wParam));
+        break;
       }
     }
 

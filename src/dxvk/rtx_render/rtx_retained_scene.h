@@ -206,6 +206,8 @@ namespace dxvk {
       // Owned geometry: where its last draw lay (placedBounds in the .cpp), and the scene origin of that draw.
       AxisAlignedBoundingBox placed;
       Vector3 placedOrigin { 0.f, 0.f, 0.f };
+      // The center of that box in the draw's view space.
+      Vector3 placedInView { 0.f, 0.f, 0.f };
     };
 
     struct Submesh {
@@ -308,7 +310,7 @@ namespace dxvk {
     Vector3 m_origin { 0.f, 0.f, 0.f };
     uint32_t m_hiddenPolicy = ~0u;
     uint64_t m_assetGlobalEpoch = ~0ull;
-    uint64_t m_optionGeneration = 0;      // g_rtxOptionResolveGeneration last seen
+    uint64_t m_optionGeneration = 0;      // g_rtxOptionDrawGeneration last seen
     bool m_categoryRecheckDue = false;    // an option changed, so API entries re-resolve their categories
     uint32_t m_lastCategoryRecheck = 0;
     uint32_t m_moved = 0;

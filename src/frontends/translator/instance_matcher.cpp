@@ -176,6 +176,7 @@ namespace dxvk {
         known.resize(chosen + 1);
       }
       PositionSlot& taken = known[chosen];
+      query.pSlotAddress = &taken;
       if (!query.positionUnknown || !query.reused) {
         if (query.reused && taken.lastFrame + 1 == frame) {
           taken.velocity = position - taken.position;
@@ -209,7 +210,7 @@ namespace dxvk {
       return slotKey(groupKey, chosen);
     }
 
-    void InstanceMatcher::unlist(std::unordered_map<XXH64_hash_t, std::vector<uint32_t>>& lists, XXH64_hash_t key,
+    void InstanceMatcher::unlist(fast_unordered_cache<std::vector<uint32_t>>& lists, XXH64_hash_t key,
                                  uint32_t slot) {
       if (key == 0) {
         return;
